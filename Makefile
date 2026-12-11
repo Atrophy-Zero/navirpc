@@ -1,5 +1,6 @@
 WASM := plugin.wasm
 NDP := navirpc.ndp
+LINT_VERSION := 2.16.0
 
 build:
 	cd plugin && GOOS=wasip1 GOARCH=wasm go build -buildmode=c-shared -o ../$(WASM) .
@@ -10,6 +11,13 @@ package: build
 
 test:
 	go test ./internal/...
+
+lint:
+	@if [ "$$(golangci-lint version --short)" != "$(LINT_VERSION)" ]; then \
+		echo "need golangci-lint $(LINT_VERSION) on PATH" >&2; exit 1; \
+	fi
+	golangci-lint run ./...
+	GOOS=wasip1 GOARCH=wasm golangci-lint run ./plugin/...
 
 setup:
 	@# git has one hooks slot and whoever writes it last wins, ask who is here
@@ -30,12 +38,12 @@ setup:
 	fi
 
 hygiene:
-	@stray=$$(find . -name '*.go' -not -path './internal/*' -not -path './plugin/*' -not -path './.git/*'); \
+	@stray=$$(find . -name '*.go' -not -path './internal/*' -not -path './plugin/*' -not -path './.git/*') || exit 1; \
 	if [ -n "$$stray" ]; then echo "go files outside internal/ and plugin/: $$stray" >&2; exit 1; fi
-	@bins=$$(git ls-files '*.wasm' '*.ndp'); \
+	@bins=$$(git ls-files '*.wasm' '*.ndp') || exit 1; \
 	if [ -n "$$bins" ]; then echo "tracked binaries: $$bins" >&2; exit 1; fi
 
 clean:
 	rm -f $(WASM) $(NDP)
 
-.PHONY: build package test setup hygiene clean
+.PHONY: build package test lint setup hygiene clean

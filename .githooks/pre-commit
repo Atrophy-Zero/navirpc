@@ -15,16 +15,12 @@ fi
 go vet ./internal/...
 GOOS=wasip1 GOARCH=wasm go vet ./plugin/
 
-fix=$(go fix -diff ./internal/... 2>&1)
-if [ -n "$fix" ]; then
-	echo "go fix has pending rewrites, run go fix ./internal/..." >&2
-	exit 1
-fi
+go fix -diff ./internal/...
+GOOS=wasip1 GOARCH=wasm go fix -diff ./plugin/...
 
 go mod tidy -diff
 
-golangci-lint run ./...
-GOOS=wasip1 GOARCH=wasm golangci-lint run ./plugin/...
+make -s lint
 
 go test ./internal/...
 GOOS=wasip1 GOARCH=wasm go build -buildmode=c-shared -o /dev/null ./plugin
