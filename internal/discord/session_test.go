@@ -6,17 +6,20 @@ import (
 	"strings"
 	"testing"
 
+	"atrophy/navirpc/internal/auth"
 	"atrophy/navirpc/internal/presence"
 )
 
 type fakeDoer struct {
-	resp Response
-	err  error
-	got  Request
+	resp  Response
+	err   error
+	got   Request
+	calls int
 }
 
 func (f *fakeDoer) Do(r Request) (Response, error) {
 	f.got = r
+	f.calls++
 	return f.resp, f.err
 }
 
@@ -53,25 +56,50 @@ func TestPublish_UpdateKeepsTokenWhenBodyOmitsIt(t *testing.T) {
 func TestPublish_RateLimitCarriesRetryAfter(t *testing.T) {
 	f := &fakeDoer{resp: Response{StatusCode: 429, Headers: map[string]string{"retry-after": "3.5"}}}
 	_, err := Publisher{D: f}.Publish("noah", presence.Desired{}, "", creds())
-	var rl interface{ RetryAfterMs() int64 }
-	if !errors.As(err, &rl) || rl.RetryAfterMs() != 3500 {
+	wire, ok := errors.AsType[*presence.SessionError](err)
+	if !ok || wire.Op != "create" || wire.Status != 429 || wire.Kind != presence.Throttled || wire.RetryAfterMs() != 3500 {
 		t.Fatalf("429 surfaces the window: %v", err)
 	}
 }
 
-func TestPublish_NonSuccessErrors(t *testing.T) {
-	f := &fakeDoer{resp: Response{StatusCode: 500}}
-	_, err := Publisher{D: f}.Publish("noah", presence.Desired{}, "", creds())
-	if err == nil {
-		t.Fatal("500 errors")
+func TestPublish_ClassifiesCreateFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+		err    error
+		kind   presence.SessionFailure
+		code   int
+	}{
+		{name: "timeout", err: errors.New("private-value"), kind: presence.Uncertain},
+		{name: "server error", status: 500, kind: presence.Uncertain},
+		{name: "missing handle", status: 200, body: `{}`, kind: presence.Uncertain},
+		{name: "invalid reply", status: 200, body: `not json`, kind: presence.Uncertain},
+		{name: "bearer denied", status: 401, kind: presence.BearerRejected},
+		{name: "forbidden", status: 403, body: `{"code":50001}`, kind: presence.Unclassified, code: 50001},
+		{name: "generic invalid form", status: 400, body: `{"code":50035,"errors":{"activities":"invalid"}}`, kind: presence.Unclassified, code: 50035},
+		{name: "broken envelope", status: 400, body: `{"code":50035} garbage`, kind: presence.Unclassified},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &fakeDoer{resp: Response{StatusCode: tc.status, Body: []byte(tc.body)}, err: tc.err}
+			handle, err := Publisher{D: f}.Publish("noah", presence.Desired{}, "", creds())
+			wire, ok := errors.AsType[*presence.SessionError](err)
+			if !ok || wire.Op != "create" || wire.Kind != tc.kind || wire.Status != tc.status || wire.Code != tc.code {
+				t.Fatalf("create classification: %v", err)
+			}
+			if handle != "" || f.calls != 1 || errors.Is(err, auth.ErrInvalidGrant) || strings.Contains(err.Error(), "private-value") {
+				t.Fatalf("failed create returned a handle, retried or exposed details: calls=%d err=%v", f.calls, err)
+			}
+		})
 	}
 }
 
 func TestPublish_NoAccessTokenErrors(t *testing.T) {
 	f := &fakeDoer{}
 	_, err := Publisher{D: f}.Publish("noah", presence.Desired{}, "", presence.Creds{ClientID: "app1"})
-	if err == nil || f.got.URL != "" {
-		t.Fatalf("no bearer, no request: err=%v url=%q", err, f.got.URL)
+	wire, ok := errors.AsType[*presence.SessionError](err)
+	if !ok || wire.Op != "create" || wire.Kind != presence.NotSent || wire.Status != 0 || f.calls != 0 {
+		t.Fatalf("missing bearer: calls=%d err=%v", f.calls, err)
 	}
 }
 
@@ -92,40 +120,48 @@ func TestClear_Succeeds(t *testing.T) {
 
 func TestClear_RateLimitSurfaces(t *testing.T) {
 	f := &fakeDoer{resp: Response{StatusCode: 429, Headers: map[string]string{"retry-after": "2"}}}
-	err := Publisher{D: f}.Clear("noah", "sess1", creds())
-	var rl interface{ RetryAfterMs() int64 }
-	if !errors.As(err, &rl) || rl.RetryAfterMs() != 2000 {
-		t.Fatalf("429 surfaces the window: %v", err)
+	ps, err := presence.Reconcile("u", presence.Desired{Seq: 2, Kind: "clear"},
+		presence.PubState{PublishedSeq: 1, SessionToken: "held"}, Publisher{D: f}, creds(), 1000)
+	wire, ok := errors.AsType[*presence.SessionError](err)
+	if !ok || wire.Op != "delete" || wire.Kind != presence.Throttled || ps.RateLimitedUntil != 3000 {
+		t.Fatalf("clear rate window: until=%d err=%v", ps.RateLimitedUntil, err)
 	}
 }
 
-func TestClear_UnaddressableTokenDrops(t *testing.T) {
-	f := &fakeDoer{resp: Response{StatusCode: 400, Body: []byte(`{"code":50014}`)}}
-	if err := (Publisher{D: f}).Clear("noah", "sess1", creds()); err != nil {
-		t.Fatalf("a 400 token can never delete anything, drop it: %v", err)
+func TestClear_HeldSessionNeedsBearer(t *testing.T) {
+	f := &fakeDoer{}
+	err := Publisher{D: f}.Clear("noah", "held", presence.Creds{})
+	wire, ok := errors.AsType[*presence.SessionError](err)
+	if !ok || wire.Op != "delete" || wire.Kind != presence.NotSent || wire.Status != 0 || f.calls != 0 {
+		t.Fatalf("delete without a bearer: calls=%d err=%v", f.calls, err)
 	}
 }
 
-func TestClear_ServerErrorRetries(t *testing.T) {
-	f := &fakeDoer{resp: Response{StatusCode: 500}}
-	if err := (Publisher{D: f}).Clear("noah", "sess1", creds()); err == nil {
-		t.Fatal("500 errors so the tick retries")
+func TestClear_Unrecognized400KeepsSession(t *testing.T) {
+	f := &fakeDoer{resp: Response{StatusCode: 400, Body: []byte(`{"code":50014,"message":"private-value"}`)}}
+	ps, err := presence.Reconcile("u", presence.Desired{Seq: 2, Kind: "clear"},
+		presence.PubState{PublishedSeq: 1, SessionToken: "held"}, Publisher{D: f}, creds(), 1000)
+	wire, ok := errors.AsType[*presence.SessionError](err)
+	if !ok || wire.Op != "delete" || wire.Kind != presence.Unclassified || wire.Status != 400 || wire.Code != 50014 {
+		t.Fatalf("unrecognized delete response: %v", err)
+	}
+	if ps.SessionToken != "held" || ps.PublishedSeq != 1 || strings.Contains(err.Error(), "private-value") {
+		t.Fatal("failed clear dropped state or exposed response")
 	}
 }
 
-func TestPublish_CreateWithoutTokenErrors(t *testing.T) {
-	f := &fakeDoer{resp: Response{StatusCode: 200, Body: []byte(`{}`)}}
-	_, err := Publisher{D: f}.Publish("noah", presence.Desired{}, "", creds())
-	if err == nil {
-		t.Fatal("a create with no handle is a failure, not a success")
+func TestPublish_RejectedCardKeepsSession(t *testing.T) {
+	body := `{"code":50035,"errors":{"activities":{"0":{"name":{"_errors":[{"code":"BASE_TYPE_REQUIRED","message":"private-value"}]}}}}}`
+	f := &fakeDoer{resp: Response{StatusCode: 400, Body: []byte(body)}}
+	ps, err := presence.Reconcile("u", presence.Desired{Seq: 2, Kind: "play"},
+		presence.PubState{PublishedSeq: 1, SessionToken: "held"}, Publisher{D: f}, creds(), 1000)
+	wire, ok := errors.AsType[*presence.SessionError](err)
+	if !ok || wire.Op != "update" || wire.Kind != presence.CardRejected || wire.Status != 400 || wire.Code != 50035 {
+		t.Fatalf("rejected activity classification: %v", err)
 	}
-}
-
-func TestPublish_CreateGarbageBodyErrors(t *testing.T) {
-	f := &fakeDoer{resp: Response{StatusCode: 200, Body: []byte(`not json`)}}
-	_, err := Publisher{D: f}.Publish("noah", presence.Desired{}, "", creds())
-	if err == nil {
-		t.Fatal("an unparseable create is a failure")
+	if ps.SessionToken != "held" || ps.PublishedSeq != 1 || f.calls != 1 ||
+		!strings.Contains(string(f.got.Body), `"token":"held"`) || strings.Contains(err.Error(), "private-value") {
+		t.Fatal("rejected update dropped state, tried another request or exposed response")
 	}
 }
 

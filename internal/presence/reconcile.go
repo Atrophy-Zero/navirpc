@@ -1,6 +1,9 @@
 package presence
 
-import "errors"
+import (
+	"errors"
+	"fmt"
+)
 
 // re-publish an unchanged session at least this often so its 20-minute discord TTL never
 // lapses during steady playback.
@@ -16,6 +19,30 @@ const (
 
 // a Publish error may carry discord's rate-limit window, honoured over the generic backoff.
 type retryAfterErr interface{ RetryAfterMs() int64 }
+
+type SessionFailure string
+
+const (
+	NotSent        SessionFailure = "not sent"
+	Throttled      SessionFailure = "rate limited"
+	BearerRejected SessionFailure = "bearer rejected"
+	CardRejected   SessionFailure = "card rejected"
+	Unclassified   SessionFailure = "unclassified response"
+	Uncertain      SessionFailure = "outcome unknown"
+)
+
+type SessionError struct {
+	Op           string
+	Kind         SessionFailure
+	Status, Code int
+	WaitMs       int64
+}
+
+func (e *SessionError) Error() string {
+	return fmt.Sprintf("session %s: %s (http %d, code %d)", e.Op, e.Kind, e.Status, e.Code)
+}
+
+func (e *SessionError) RetryAfterMs() int64 { return e.WaitMs }
 
 // the caller proves it ran the refresh by handing the creds over, the publisher
 // never reaches into storage for them

@@ -15,7 +15,7 @@ type hostDoer struct{}
 
 func (hostDoer) Do(r discord.Request) (discord.Response, error) {
 	resp, err := host.HTTPSend(host.HTTPRequest{
-		Method: r.Method, URL: r.URL, Headers: r.Headers, Body: r.Body, TimeoutMs: r.TimeoutMs,
+		Method: r.Method, URL: r.URL, Headers: r.Headers, Body: r.Body, TimeoutMs: r.TimeoutMs, NoFollowRedirects: true,
 	})
 	if err != nil {
 		return discord.Response{}, fmt.Errorf("host http: %w", err)
