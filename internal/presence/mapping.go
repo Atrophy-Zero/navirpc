@@ -51,9 +51,23 @@ type Prefs struct {
 	Buttons           []Button
 }
 
-// position and now are unix-ms.
+// the old callback still anchors at delivery time, keep its timestamps until it moves
+// to the report clock
 func Map(t Track, prefs Prefs, positionMs, nowMs int64) Activity {
 	start := nowMs - positionMs
+	return mapActivity(t, prefs, start, start+t.DurationMs)
+}
+
+// MapReport returns false for an invalid clock. The caller still decides whether the play is eligible
+func MapReport(r Report, prefs Prefs) (Activity, bool) {
+	start, end, _, ok := playClock(r)
+	if !ok {
+		return Activity{}, false
+	}
+	return mapActivity(r.Track, prefs, start, end), true
+}
+
+func mapActivity(t Track, prefs Prefs, start, end int64) Activity {
 	a := Activity{
 		Type:              activityType(prefs.Type),
 		Name:              render(prefs.Header, t),
@@ -64,7 +78,7 @@ func Map(t Track, prefs Prefs, positionMs, nowMs int64) Activity {
 		StateURL:          render(prefs.StateURL, t),
 		StatusDisplayType: statusDisplayType(prefs.StatusDisplayType),
 		Start:             start,
-		End:               start + t.DurationMs,
+		End:               end,
 		LargeText:         render(prefs.LargeText, t),
 		SmallImage:        render(prefs.SmallImage, t),
 		SmallText:         render(prefs.SmallText, t),

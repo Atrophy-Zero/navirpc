@@ -63,3 +63,24 @@ func TestMap_URLsAndButtonsTemplate(t *testing.T) {
 		t.Fatalf("static button passthrough: %+v", a.Buttons[1])
 	}
 }
+
+func TestClock_MapReport(t *testing.T) {
+	r := Report{AtMs: 1_000_000, PositionMs: 60_000, Rate: 2, Track: Track{Title: "Track", DurationMs: 180_000}}
+	prefs := Prefs{Details: "{track}"}
+	a, ok := MapReport(r, prefs)
+	if !ok || a.Details != "Track" || a.Start != 970_000 || a.End != 1_060_000 {
+		t.Fatalf("mapped report: %+v, ok=%v", a, ok)
+	}
+	r.Track.DurationMs = 0
+	a, ok = MapReport(r, prefs)
+	if !ok || a.Start != 970_000 || a.End != 0 {
+		t.Fatalf("mapped stream: %+v, ok=%v", a, ok)
+	}
+	if a := Map(r.Track, prefs, r.PositionMs, r.AtMs); a.Start != 940_000 || a.End != 940_000 {
+		t.Fatalf("legacy stream: %+v", a)
+	}
+	r.AtMs = 0
+	if a, ok := MapReport(r, prefs); ok {
+		t.Fatalf("mapped missing source time: %+v", a)
+	}
+}
