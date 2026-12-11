@@ -31,6 +31,11 @@ func Adopt(store TokenStore, user, seed, clientID string) error {
 	return store.Save(user, *Reconcile(seed, clientID, nil))
 }
 
-func NeedsRefresh(cur Stored, nowUnix int64) bool {
-	return !cur.Dead && cur.Refresh != "" && nowUnix >= cur.ExpiresAt-refreshMarginSec
+func UsableBearer(s Stored, now int64) bool {
+	return !s.Dead && s.Access != "" && now < s.ExpiresAt
+}
+
+func NeedsRefresh(s Stored, now int64) bool {
+	return !s.Dead && s.Refresh != "" &&
+		(!UsableBearer(s, now) || now >= s.ExpiresAt-refreshMarginSec)
 }

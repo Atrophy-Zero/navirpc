@@ -127,7 +127,7 @@ func retireUser(user string) error {
 		return fmt.Errorf("read presence: %w", err)
 	}
 	if ps.SessionToken != "" {
-		if !hasToken || s.Dead || s.Access == "" || time.Now().Unix() >= s.ExpiresAt {
+		if !auth.UsableBearer(s, time.Now().Unix()) {
 			return errors.New("clear needs a usable bearer")
 		}
 		creds := presence.Creds{Access: s.Access, ClientID: s.ClientID}
@@ -203,7 +203,11 @@ func (plugin) PlaybackReport(r scrobbler.PlaybackReportRequest) error {
 	store := boundTokenStore{binding: binding}
 	s, err := auth.EnsureFresh(r.Username, store, discord.Refresher{D: hostDoer{}}, time.Now().Unix())
 	if err != nil {
-		pdk.Log(pdk.LogError, "navirpc: token for "+r.Username+" unusable, reconnect: "+err.Error())
+		if errors.Is(err, auth.ErrInvalidGrant) {
+			pdk.Log(pdk.LogError, "navirpc: reconnect required for "+r.Username+": "+err.Error())
+		} else {
+			warnUser(r.Username, "renew token", err)
+		}
 		return nil
 	}
 	if !binding.Matches(s) {
@@ -245,7 +249,7 @@ func (plugin) OnCallback(scheduler.SchedulerCallbackRequest) error {
 			warnUser(user, "read token", err)
 			continue
 		}
-		if !ok || !binding.Matches(s) || s.Dead || auth.NeedsRefresh(s, now.Unix()) {
+		if !ok || !binding.Matches(s) || !auth.UsableBearer(s, now.Unix()) || auth.NeedsRefresh(s, now.Unix()) {
 			continue // no usable access token, the report path refreshes on the next action
 		}
 		ps, _, err := loadPresence(user)

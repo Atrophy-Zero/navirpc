@@ -3,26 +3,13 @@ package discord
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/url"
-	"strconv"
-	"strings"
 
 	"atrophy/navirpc/internal/auth"
 )
 
 var _ auth.Refresher = Refresher{}
-
-// the first line of whatever discord sent, enough to log without dumping a cdn error page
-func snippet(b []byte) string {
-	s := strings.TrimSpace(string(b))
-	if i := strings.IndexByte(s, '\n'); i >= 0 {
-		s = s[:i]
-	}
-	if len(s) > 80 {
-		s = s[:80]
-	}
-	return s
-}
 
 type Refresher struct {
 	D Doer
@@ -38,34 +25,38 @@ func (r Refresher) Refresh(clientID, refreshToken string) (access, newRefresh st
 		TimeoutMs: 10000,
 	})
 	if err != nil {
-		return "", "", 0, err
+		return "", "", 0, errors.New("token refresh transport failed")
+	}
+	if resp.StatusCode == 429 {
+		return "", "", 0, auth.ErrRenewalRefused
 	}
 	if resp.StatusCode == 400 {
-		var e struct {
-			Err string `json:"error"`
-		}
-		json.Unmarshal(resp.Body, &e) //nolint:errcheck // an unparseable 400 stays transient below, ambiguity never gets the kill verdict
-		if e.Err == "invalid_grant" {
+		var fields map[string]json.RawMessage
+		var reason string
+		if json.Unmarshal(resp.Body, &fields) == nil &&
+			json.Unmarshal(fields["error"], &reason) == nil && reason == "invalid_grant" {
 			return "", "", 0, auth.ErrInvalidGrant
 		}
-		// only a real dead-grant verdict kills a stored token, the kill is irreversible.
-		// widen this condition and someone's redoing oauth over a cdn whoopsie
-		reason := e.Err
-		if reason == "" {
-			reason = snippet(resp.Body)
-		}
-		return "", "", 0, errors.New("token refresh 400 " + reason)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", "", 0, errors.New("token refresh http " + strconv.Itoa(resp.StatusCode))
+		return "", "", 0, fmt.Errorf("token refresh http %d", resp.StatusCode)
 	}
-	var out struct {
-		Access    string `json:"access_token"`
-		Refresh   string `json:"refresh_token"`
-		ExpiresIn int64  `json:"expires_in"`
+	return decodeGrant(resp.Body)
+}
+
+func decodeGrant(body []byte) (access, rotated string, lifetime int64, err error) {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(body, &fields) != nil || fields == nil {
+		return "", "", 0, errors.New("invalid refresh reply")
 	}
-	if err := json.Unmarshal(resp.Body, &out); err != nil {
-		return "", "", 0, err
+	if raw, ok := fields["refresh_token"]; ok {
+		if json.Unmarshal(raw, &rotated) != nil || rotated == "" {
+			return "", "", 0, errors.New("invalid refresh token in reply")
+		}
 	}
-	return out.Access, out.Refresh, out.ExpiresIn, nil
+	if json.Unmarshal(fields["access_token"], &access) != nil || access == "" ||
+		json.Unmarshal(fields["expires_in"], &lifetime) != nil || lifetime <= 0 {
+		return "", rotated, 0, errors.New("invalid bearer in refresh reply")
+	}
+	return access, rotated, lifetime, nil
 }

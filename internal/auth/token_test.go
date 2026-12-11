@@ -47,13 +47,35 @@ func TestNeedsRefresh(t *testing.T) {
 	if !NeedsRefresh(Stored{Refresh: "r", ExpiresAt: 0}, 100) {
 		t.Fatal("no access token yet (ExpiresAt 0) should need refresh")
 	}
-	if NeedsRefresh(Stored{Refresh: "r", ExpiresAt: 1_000_000}, 100) {
+	if NeedsRefresh(Stored{Refresh: "r", Access: "at", ExpiresAt: 1_000_000}, 100) {
 		t.Fatal("far from expiry should not need refresh")
 	}
-	if !NeedsRefresh(Stored{Refresh: "r", ExpiresAt: 100 + refreshMarginSec}, 200) {
+	if !NeedsRefresh(Stored{Refresh: "r", Access: "at", ExpiresAt: 100 + refreshMarginSec}, 200) {
 		t.Fatal("inside the margin should need refresh")
+	}
+	if !NeedsRefresh(Stored{Refresh: "r", ExpiresAt: 1_000_000}, 100) {
+		t.Fatal("expiry alone does not prove a bearer is present")
 	}
 	if NeedsRefresh(Stored{Refresh: "r", ExpiresAt: 1_000_000, Dead: true}, 999_999) {
 		t.Fatal("a dead token should never refresh")
+	}
+}
+
+func TestUsableBearer(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		s    Stored
+		want bool
+	}{
+		{"before expiry", Stored{Access: "at", ExpiresAt: 101}, true},
+		{"at expiry", Stored{Access: "at", ExpiresAt: 100}, false},
+		{"dead binding", Stored{Access: "at", ExpiresAt: 101, Dead: true}, false},
+		{"empty access", Stored{ExpiresAt: 101}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := UsableBearer(tc.s, 100); got != tc.want {
+				t.Fatalf("usable bearer: %t", got)
+			}
+		})
 	}
 }

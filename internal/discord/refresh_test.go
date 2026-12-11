@@ -16,35 +16,64 @@ func TestRefresh_ParsesGrant(t *testing.T) {
 	}
 }
 
+func TestDecodeGrant_BadLifetimeKeepsRotation(t *testing.T) {
+	access, refresh, exp, err := decodeGrant([]byte(`{"refresh_token":"r2","access_token":"at","expires_in":"bad"}`))
+	if err == nil || access != "" || refresh != "r2" || exp != 0 {
+		t.Fatalf("bad bearer lost a valid rotation or escaped decode: err=%v", err)
+	}
+}
+
+func TestDecodeGrant_RotationIsOptional(t *testing.T) {
+	access, refresh, exp, err := decodeGrant([]byte(`{"access_token":"at","expires_in":604800}`))
+	if err != nil || access != "at" || refresh != "" || exp != 604800 {
+		t.Fatalf("valid bearer without rotation: err=%v", err)
+	}
+}
+
+func TestDecodeGrant_MalformedRotationRejectsBearer(t *testing.T) {
+	access, refresh, exp, err := decodeGrant([]byte(`{"refresh_token":null,"access_token":"at","expires_in":604800}`))
+	if err == nil || access != "" || refresh != "" || exp != 0 {
+		t.Fatalf("malformed rotation was ignored: err=%v", err)
+	}
+}
+
+func TestRefresh_429RefusesRenewal(t *testing.T) {
+	f := &fakeDoer{resp: Response{StatusCode: 429}}
+	access, refresh, exp, err := Refresher{D: f}.Refresh("app1", "rt1")
+	if !errors.Is(err, auth.ErrRenewalRefused) || access != "" || refresh != "" || exp != 0 {
+		t.Fatalf("token endpoint refusal: err=%v", err)
+	}
+}
+
 func TestRefresh_InvalidGrantOn400(t *testing.T) {
 	f := &fakeDoer{resp: Response{StatusCode: 400, Body: []byte(`{"error":"invalid_grant"}`)}}
 	_, _, _, err := Refresher{D: f}.Refresh("app1", "rt1")
-	if !errors.Is(err, auth.ErrInvalidGrant) {
+	if !errors.Is(err, auth.ErrInvalidGrant) || errors.Is(err, auth.ErrRenewalRefused) {
 		t.Fatalf("400 is the dead-token sentinel: %v", err)
 	}
 }
 
 func TestRefresh_ServerErrorIsTransient(t *testing.T) {
-	f := &fakeDoer{resp: Response{StatusCode: 502}}
-	_, _, _, err := Refresher{D: f}.Refresh("app1", "rt1")
-	if err == nil || errors.Is(err, auth.ErrInvalidGrant) {
-		t.Fatalf("5xx is not a dead token: %v", err)
+	f := &fakeDoer{resp: Response{StatusCode: 502, Body: []byte(`{"error":"invalid_grant","refresh_token":"rt2"}`)}}
+	_, refresh, _, err := Refresher{D: f}.Refresh("app1", "rt1")
+	if err == nil || errors.Is(err, auth.ErrInvalidGrant) || errors.Is(err, auth.ErrRenewalRefused) || refresh != "" {
+		t.Fatalf("5xx yielded a grant or a definite verdict: %v", err)
 	}
 }
 
 func TestRefresh_MalformedBodyErrors(t *testing.T) {
 	f := &fakeDoer{resp: Response{StatusCode: 200, Body: []byte(`{"access_token":`)}}
 	access, _, _, err := Refresher{D: f}.Refresh("app1", "rt1")
-	if err == nil || access != "" {
+	if err == nil || access != "" || errors.Is(err, auth.ErrRenewalRefused) || errors.Is(err, auth.ErrInvalidGrant) {
 		t.Fatalf("unparseable 200 is an error: access=%q err=%v", access, err)
 	}
 }
 
-func TestRefresh_TransportErrorPropagates(t *testing.T) {
-	f := &fakeDoer{err: errors.New("dial timeout")}
+func TestRefresh_TransportFailureKeepsDetailsPrivate(t *testing.T) {
+	f := &fakeDoer{err: errors.New("dial timeout on private-value")}
 	_, _, _, err := Refresher{D: f}.Refresh("app1", "rt1")
-	if err == nil {
-		t.Fatal("transport failure surfaces")
+	if err == nil || errors.Is(err, auth.ErrRenewalRefused) || strings.Contains(err.Error(), "private-value") {
+		t.Fatalf("transport failure classification or redaction: %v", err)
 	}
 }
 
@@ -54,6 +83,9 @@ func TestRefresh_Other400IsTransient(t *testing.T) {
 	if err == nil || errors.Is(err, auth.ErrInvalidGrant) {
 		t.Fatalf("a non-grant 400 must not kill the token: %v", err)
 	}
+	if strings.Contains(err.Error(), "invalid_request") {
+		t.Fatalf("unrecognized error echoed into diagnostics: %v", err)
+	}
 }
 
 func TestRefresh_Unparseable400IsTransient(t *testing.T) {
@@ -62,7 +94,7 @@ func TestRefresh_Unparseable400IsTransient(t *testing.T) {
 	if err == nil || errors.Is(err, auth.ErrInvalidGrant) {
 		t.Fatalf("ambiguity must not kill the token: %v", err)
 	}
-	if !strings.Contains(err.Error(), "cloudflare says no") {
-		t.Fatalf("the raw body rides in the error: %v", err)
+	if strings.Contains(err.Error(), "cloudflare says no") {
+		t.Fatalf("raw body leaked into the error: %v", err)
 	}
 }
