@@ -2,9 +2,12 @@ package discord
 
 import (
 	"encoding/json"
+	"errors"
+	"math"
 	"strconv"
 	"strings"
 
+	"atrophy/navirpc/internal/auth"
 	"atrophy/navirpc/internal/presence"
 )
 
@@ -46,7 +49,7 @@ func (p Publisher) Clear(_, sessionToken string, c presence.Creds) error {
 }
 
 func (p Publisher) post(op, path, bearer string, payload any) (Response, error) {
-	if bearer == "" {
+	if !auth.HasBearer(bearer) {
 		return Response{}, &presence.SessionError{Op: op, Kind: presence.NotSent}
 	}
 	body, err := json.Marshal(payload)
@@ -82,7 +85,7 @@ func sessionFailure(op string, resp Response) *presence.SessionError {
 	}
 	switch {
 	case e.Status == 429:
-		e.Kind, e.WaitMs = presence.Throttled, retryAfterMs(resp.Headers)
+		e.Kind, e.WaitMs = presence.Throttled, retryAfterMs(resp.Headers, fields["retry_after"])
 	case e.Status == 401:
 		e.Kind = presence.BearerRejected
 	case e.Status >= 500 && e.Status < 600:
@@ -118,22 +121,33 @@ func hasFieldError(fields map[string]any) bool {
 	return false
 }
 
-func retryAfterMs(h map[string]string) int64 {
-	for _, k := range []string{"Retry-After", "X-RateLimit-Reset-After"} {
-		if v := headerGet(h, k); v != "" {
-			if f, err := strconv.ParseFloat(v, 64); err == nil && f > 0 {
-				return int64(f * 1000)
-			}
+func retryAfterMs(headers map[string]string, body json.RawMessage) int64 {
+	wait := secondsToMs(string(body))
+	for k, v := range headers {
+		if strings.EqualFold(k, "Retry-After") || strings.EqualFold(k, "X-RateLimit-Reset-After") {
+			wait = max(wait, secondsToMs(v))
 		}
 	}
-	return 2000
+	if wait == 0 {
+		return 2000
+	}
+	return wait
 }
 
-func headerGet(h map[string]string, key string) string {
-	for k, v := range h {
-		if strings.EqualFold(k, key) {
-			return v
-		}
+func secondsToMs(raw string) int64 {
+	if strings.ContainsAny(raw, "_xXpP") {
+		return 0
 	}
-	return ""
+	f, err := strconv.ParseFloat(strings.TrimSpace(raw), 64)
+	if errors.Is(err, strconv.ErrRange) && f > 0 {
+		return math.MaxInt64
+	}
+	if err != nil || f <= 0 || math.IsNaN(f) || math.IsInf(f, 0) {
+		return 0
+	}
+	ms := math.Ceil(f * 1000)
+	if ms >= 1<<63 {
+		return math.MaxInt64
+	}
+	return int64(ms)
 }

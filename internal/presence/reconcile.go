@@ -113,7 +113,7 @@ func Reconcile(userID string, d Desired, ps PubState, pub Publisher, c Creds, no
 		ps.Fails++
 		var ra retryAfterErr
 		if errors.As(err, &ra) && ra.RetryAfterMs() > 0 {
-			ps.BackoffUntil = nowMs + ra.RetryAfterMs()
+			ps.BackoffUntil = addMs(nowMs, ra.RetryAfterMs())
 			ps.RateLimitedUntil = ps.BackoffUntil
 		} else {
 			ps.BackoffUntil = nowMs + backoffMs(ps.Fails)

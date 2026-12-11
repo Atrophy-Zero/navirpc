@@ -190,7 +190,7 @@ func TestImportLegacy_UnattributedHandle(t *testing.T) {
 	}
 	r := savedOwner(t, s)
 	if r.Active != nil || len(r.Retiring) != 1 || r.Retiring[0].Handle != "old-handle" ||
-		r.Retiring[0].Pending != remove || r.Retiring[0].PossibleUntilMs != 0 {
+		r.Retiring[0].Pending != remove {
 		t.Fatal("unattributed handle escaped quarantine")
 	}
 }

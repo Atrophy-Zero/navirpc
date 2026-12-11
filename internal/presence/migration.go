@@ -71,7 +71,6 @@ type BindingSession struct {
 	Login           auth.Stored `json:",omitzero"`
 	Handle          string
 	Pending         string
-	PossibleUntilMs int64
 	WaitUntilMs     int64
 	WaitOp          string
 	LastSuccessMs   int64
@@ -140,7 +139,7 @@ func (s *BindingSession) UnmarshalJSON(b []byte) error {
 			return err
 		}
 	}
-	return decodeRecord(b, (*session)(s), "Revision", "Handle", "Pending", "PossibleUntilMs", "?RejectedBearers",
+	return decodeRecord(b, (*session)(s), "Revision", "Handle", "Pending", "?RejectedBearers",
 		"WaitUntilMs", "WaitOp", "LastSuccessMs", "Failures", "NeedsClear", "RenewalTried", "TriedRecovery", "HoldReported")
 }
 
@@ -162,7 +161,7 @@ func (r OwnerRecord) validate() error {
 	seen := make(map[uint64]bool)
 	check := func(s BindingSession, active bool) error {
 		if s.Revision == 0 || s.Revision > r.NextRevision || seen[s.Revision] ||
-			s.WaitUntilMs < 0 || s.LastSuccessMs < 0 || s.PossibleUntilMs < 0 || s.Failures < 0 {
+			s.WaitUntilMs < 0 || s.LastSuccessMs < 0 || s.Failures < 0 {
 			return errors.New("invalid owner revision")
 		}
 		seen[s.Revision] = true

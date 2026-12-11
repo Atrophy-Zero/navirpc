@@ -3,6 +3,7 @@ package discord
 import (
 	"encoding/json"
 	"errors"
+	"math"
 	"strings"
 	"testing"
 
@@ -59,6 +60,30 @@ func TestPublish_RateLimitCarriesRetryAfter(t *testing.T) {
 	wire, ok := errors.AsType[*presence.SessionError](err)
 	if !ok || wire.Op != "create" || wire.Status != 429 || wire.Kind != presence.Throttled || wire.RetryAfterMs() != 3500 {
 		t.Fatalf("429 surfaces the window: %v", err)
+	}
+}
+
+func TestPublish_RateLimitTakesLongestDelay(t *testing.T) {
+	for _, tt := range []struct {
+		body   string
+		retry  string
+		reset  string
+		wantMs int64
+	}{
+		{`{"retry_after":0.0711}`, "", "", 72},
+		{`{"retry_after":3.001}`, "2", "1.003", 3001},
+		{`{"retry_after":0.1}`, "3", "4.25", 4250},
+		{`{"retry_after":"private-value"}`, "NaN", "-1", 2000},
+		{`{"retry_after":1e40}`, "3", "4", math.MaxInt64},
+	} {
+		f := &fakeDoer{resp: Response{StatusCode: 429, Body: []byte(tt.body), Headers: map[string]string{
+			"rEtRy-AfTeR": tt.retry, "X-RateLimit-Reset-After": tt.reset,
+		}}}
+		err := (Publisher{D: f}).Clear("u", "held", creds())
+		wire, ok := errors.AsType[*presence.SessionError](err)
+		if !ok || wire.Kind != presence.Throttled || wire.RetryAfterMs() != tt.wantMs {
+			t.Fatalf("429 delay: expected=%d response=%+v", tt.wantMs, wire)
+		}
 	}
 }
 
@@ -130,7 +155,7 @@ func TestClear_RateLimitSurfaces(t *testing.T) {
 
 func TestClear_HeldSessionNeedsBearer(t *testing.T) {
 	f := &fakeDoer{}
-	err := Publisher{D: f}.Clear("noah", "held", presence.Creds{})
+	err := Publisher{D: f}.Clear("noah", "held", presence.Creds{Access: " \t"})
 	wire, ok := errors.AsType[*presence.SessionError](err)
 	if !ok || wire.Op != "delete" || wire.Kind != presence.NotSent || wire.Status != 0 || f.calls != 0 {
 		t.Fatalf("delete without a bearer: calls=%d err=%v", f.calls, err)
