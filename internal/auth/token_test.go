@@ -1,6 +1,23 @@
 package auth
 
-import "testing"
+import (
+	"errors"
+	"testing"
+)
+
+func TestAdopt_ReadFailureKeepsRotation(t *testing.T) {
+	st := &fakeStore{
+		s:       Stored{Seed: "seed", Refresh: "live", ClientID: "app"},
+		loadErr: errors.New("read failed"),
+	}
+	if err := Adopt(st, "u", "seed", "app"); err == nil || st.saved != nil {
+		t.Fatal("failed read allowed a seed write")
+	}
+	st.loadErr, st.ok = nil, true
+	if err := Adopt(st, "u", "seed", "app"); err != nil || st.saved != nil {
+		t.Fatal("unchanged binding wrote to the store")
+	}
+}
 
 func TestReconcile_NewSeedAdoptsAndClearsDead(t *testing.T) {
 	cur := &Stored{Seed: "old", ClientID: "c", Refresh: "rotated", Dead: true}

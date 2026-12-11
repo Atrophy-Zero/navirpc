@@ -4,6 +4,8 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -40,75 +42,49 @@ var (
 	_ scheduler.CallbackProvider = (*plugin)(nil)
 )
 
-type userConfig struct {
-	Username string `json:"username"`
-	Token    string `json:"token"`
-	Config   string `json:"config"`
-}
-
-// the bool says the config parsed, which is a different question from whether anyone's in
-// it. sounds pedantic until you notice retirement deletes tokens off this answer, and a
-// rotated refresh token is gone for good
-func readUsers() ([]userConfig, bool) {
-	raw, ok := pdk.GetConfig("users")
-	if !ok || raw == "" {
-		return nil, false
-	}
-	var users []userConfig
-	if json.Unmarshal([]byte(raw), &users) != nil {
-		pdk.Log(pdk.LogWarn, "navirpc: users config is not a json array")
-		return nil, false
-	}
-	return users, true
-}
-
-func findUser(username string) (userConfig, bool) {
-	users, _ := readUsers()
-	for _, u := range users {
-		if u.Username == username {
-			return u, true
-		}
-	}
-	return userConfig{}, false
+func readBindings() auth.Bindings {
+	raw, _ := pdk.GetConfig("users")
+	return auth.ParseBindings(raw, centralClientID)
 }
 
 func (plugin) OnInit() error {
+	now := time.Now()
 	store := kvStore{}
-	nowMs := time.Now().UnixMilli()
-	users, readable := readUsers()
-	configured := map[string]bool{}
-	for _, u := range users {
-		configured[u.Username] = true
-		// an own-app token carries its own client_id and wins, else the central app
-		seed, clientID := authFrom(u.Token)
-		if clientID == "" {
-			clientID = centralClientID
-		}
-		var cur *auth.Stored
-		if s, ok := store.Load(u.Username); ok {
-			cur = &s
-		}
-		next := auth.Reconcile(seed, clientID, cur)
-		// write only on a real config change of seed or client_id, so a reload can't clobber
-		// a token the report path just rotated on the other goroutine
-		if cur == nil || cur.Seed != seed || cur.ClientID != clientID {
-			if err := store.Save(u.Username, *next); err != nil {
-				pdk.Log(pdk.LogWarn, "navirpc: could not persist token for "+u.Username+": "+err.Error())
-			}
-		}
-		// don't be tempted to delete the state here, the stored session token is the only
-		// handle that can take the card down and without it it just sits there till the
-		// TTL reaps it
-		st := loadSnapshot(u.Username)
-		if snap, armed := presence.ArmClear(clearDebounceMs, st.Snapshot, loadPresence(u.Username).PublishedSeq, nowMs); armed {
-			st.Snapshot = snap
-			saveSnapshot(u.Username, st)
+	bindings := readBindings()
+	for user := range bindings.Members {
+		if _, ok := bindings.Active[user]; !ok {
+			pdk.Log(pdk.LogWarn, "navirpc: invalid or duplicate binding for "+user)
 		}
 	}
-	// an unreadable config is not an empty one, and treating it as one would nuke every
-	// token in the store over a single typo
-	if readable {
-		retireAbsent(configured)
+	for user, binding := range bindings.Active {
+		if err := auth.Adopt(store, user, binding.Seed, binding.ClientID); err != nil {
+			warnUser(user, "adopt binding", err)
+			continue
+		}
+		st, found, err := loadSnapshot(user)
+		if err != nil {
+			warnUser(user, "read playback", err)
+			continue
+		}
+		if !found {
+			continue
+		}
+		ps, _, err := loadPresence(user)
+		if err != nil {
+			warnUser(user, "read presence", err)
+			continue
+		}
+		if snap, armed := presence.ArmClear(clearDebounceMs, st.Snapshot, ps.PublishedSeq, now.UnixMilli()); armed {
+			st.Snapshot = snap
+			if err := saveSnapshot(user, st); err != nil {
+				warnUser(user, "save startup clear", err)
+			}
+		}
+	}
+	if bindings.Complete {
+		retireAbsent(bindings.Members)
+	} else {
+		pdk.Log(pdk.LogWarn, "navirpc: incomplete users config, skipping retirement")
 	}
 	if _, err := host.SchedulerScheduleRecurring(tickCron, "", "keepalive"); err != nil {
 		pdk.Log(pdk.LogWarn, "navirpc: scheduler register failed: "+err.Error())
@@ -116,61 +92,61 @@ func (plugin) OnInit() error {
 	return nil
 }
 
-// nothing ever ticks an unconfigured user, so there's no later pass to lean on. this is the
-// one shot at taking their card down, miss it and it hangs about till the TTL
 func retireAbsent(configured map[string]bool) {
-	keys, err := listKeys("presence:")
-	if err != nil {
-		return
-	}
-	// a user whose clear didnt land keeps their keys. delete the token here and you've
-	// binned the only credential a retry could ever use, which is a daft way to lose a card.
-	// discord counts a clear against a dead session as success, so this stops on its own
-	retry := map[string]bool{}
-	for _, k := range keys {
-		user := strings.TrimPrefix(k, "presence:")
-		if configured[user] {
-			continue
-		}
-		ps := loadPresence(user)
-		if ps.SessionToken == "" {
-			continue
-		}
-		s, ok := kvStore{}.Load(user)
-		if !ok || s.Access == "" {
-			continue
-		}
-		creds := presence.Creds{Access: s.Access, ClientID: s.ClientID}
-		if err := (discord.Publisher{D: hostDoer{}}).Clear(user, ps.SessionToken, creds); err != nil {
-			pdk.Log(pdk.LogWarn, "navirpc: could not clear the card for retired user "+user+", keeping their state to retry: "+err.Error())
-			retry[user] = true
-		}
-	}
+	absent := map[string]bool{}
 	for _, prefix := range []string{"token:", "playback:", "presence:"} {
-		keys, err := listKeys(prefix)
+		keys, err := host.KVStoreList(prefix)
 		if err != nil {
-			continue
+			pdk.Log(pdk.LogWarn, "navirpc: list "+prefix+" for retirement: "+err.Error())
+			return
 		}
-		for _, k := range keys {
-			user := strings.TrimPrefix(k, prefix)
-			if !configured[user] && !retry[user] {
-				deleteKey(k)
+		for _, key := range keys {
+			if user, ok := strings.CutPrefix(key, prefix); ok && !configured[user] {
+				absent[user] = true
 			}
+		}
+	}
+	for user := range absent {
+		if err := retireUser(user); err != nil {
+			warnUser(user, "retire binding", err)
 		}
 	}
 }
 
-// the token field is a raw refresh token or the connect page's auth unit {token, client_id}.
-// client_id is empty when the central app was used, the caller falls back to it.
-func authFrom(token string) (seed, clientID string) {
-	var blob struct {
-		Token    string `json:"token"`
-		ClientID string `json:"client_id"`
+func retireUser(user string) error {
+	s, hasToken, err := (kvStore{}).Load(user)
+	if err != nil {
+		return fmt.Errorf("read token: %w", err)
 	}
-	if json.Unmarshal([]byte(token), &blob) == nil && blob.Token != "" {
-		return blob.Token, blob.ClientID
+	_, hasPlayback, err := loadSnapshot(user)
+	if err != nil {
+		return fmt.Errorf("read playback: %w", err)
 	}
-	return token, ""
+	ps, hasPresence, err := loadPresence(user)
+	if err != nil {
+		return fmt.Errorf("read presence: %w", err)
+	}
+	if ps.SessionToken != "" {
+		if !hasToken || s.Dead || s.Access == "" || time.Now().Unix() >= s.ExpiresAt {
+			return errors.New("clear needs a usable bearer")
+		}
+		creds := presence.Creds{Access: s.Access, ClientID: s.ClientID}
+		if err := (discord.Publisher{D: hostDoer{}}).Clear(user, ps.SessionToken, creds); err != nil {
+			return fmt.Errorf("clear card: %w", err)
+		}
+	}
+	// delete the token first and a failed kv delete leaves the local handle without its credential
+	for _, record := range []struct {
+		prefix string
+		found  bool
+	}{{"playback", hasPlayback}, {"presence", hasPresence}, {"token", hasToken}} {
+		if record.found {
+			if err := host.KVStoreDelete(record.prefix + ":" + user); err != nil {
+				return fmt.Errorf("delete %s: %w", record.prefix, err)
+			}
+		}
+	}
+	return nil
 }
 
 func (plugin) PlaybackReport(r scrobbler.PlaybackReportRequest) error {
@@ -178,17 +154,25 @@ func (plugin) PlaybackReport(r scrobbler.PlaybackReportRequest) error {
 	// bail before touching the store, a trailing stop from someone just pulled out of the
 	// config would otherwise recreate the keys the sweep just took, and the sweep only runs
 	// on init so theyd sit there till the next restart. miserable thing to track down
-	u, ok := findUser(r.Username)
+	binding, ok := readBindings().Active[r.Username]
 	if !ok {
 		return nil
 	}
-	st := loadSnapshot(r.Username)
+	st, _, err := loadSnapshot(r.Username)
+	if err != nil {
+		warnUser(r.Username, "read playback", err)
+		return nil
+	}
+	if _, _, err := loadPresence(r.Username); err != nil {
+		warnUser(r.Username, "read presence", err)
+		return nil
+	}
 	us := presence.RestoreUserState(clearDebounceMs, st.Snapshot)
 
 	var desired presence.Desired
 	switch r.State {
 	case "playing", "starting":
-		l := parseLook(r.Username, u.Config)
+		l := parseLook(r.Username, binding.Config)
 		tk := track(r)
 		act := presence.Map(tk, l.Prefs(), r.PositionMs, nowMs)
 		// resolve art only on an album change, keyed off the raw track identity. the
@@ -208,22 +192,37 @@ func (plugin) PlaybackReport(r scrobbler.PlaybackReportRequest) error {
 		return nil
 	}
 	st.Snapshot = us.Snapshot()
-	saveSnapshot(r.Username, st)
+	if err := saveSnapshot(r.Username, st); err != nil {
+		warnUser(r.Username, "save playback", err)
+		return nil
+	}
 
 	if desired.Seq == 0 {
 		return nil
 	}
-	s, err := auth.EnsureFresh(r.Username, kvStore{}, discord.Refresher{D: hostDoer{}}, time.Now().Unix())
+	store := boundTokenStore{binding: binding}
+	s, err := auth.EnsureFresh(r.Username, store, discord.Refresher{D: hostDoer{}}, time.Now().Unix())
 	if err != nil {
 		pdk.Log(pdk.LogError, "navirpc: token for "+r.Username+" unusable, reconnect: "+err.Error())
 		return nil
 	}
-	creds := presence.Creds{Access: s.Access, ClientID: s.ClientID}
-	ps, err := presence.Reconcile(r.Username, desired, loadPresence(r.Username), discord.Publisher{D: hostDoer{}}, creds, nowMs)
-	if err != nil {
-		pdk.Log(pdk.LogWarn, "navirpc: reconcile for "+r.Username+" failed: "+err.Error())
+	if !binding.Matches(s) {
+		return nil
 	}
-	savePresence(r.Username, ps)
+	// the tick may have cleared the handle while we were waiting on http
+	ps, _, err := loadPresence(r.Username)
+	if err != nil {
+		warnUser(r.Username, "read presence before publish", err)
+		return nil
+	}
+	creds := presence.Creds{Access: s.Access, ClientID: s.ClientID}
+	ps, err = presence.Reconcile(r.Username, desired, ps, discord.Publisher{D: hostDoer{}}, creds, nowMs)
+	if err != nil {
+		warnUser(r.Username, "reconcile", err)
+	}
+	if err := savePresence(r.Username, ps); err != nil {
+		warnUser(r.Username, "save presence result", err)
+	}
 	return nil
 }
 
@@ -231,29 +230,41 @@ func (plugin) PlaybackReport(r scrobbler.PlaybackReportRequest) error {
 // token. it never refreshes so the token key stays single-owner, and it writes only
 // the presence key.
 func (plugin) OnCallback(scheduler.SchedulerCallbackRequest) error {
-	nowMs := time.Now().UnixMilli()
-	nowUnix := time.Now().Unix()
-	users, _ := readUsers()
-	for _, u := range users {
-		snap := loadSnapshot(u.Username)
+	now := time.Now()
+	for user, binding := range readBindings().Active {
+		snap, _, err := loadSnapshot(user)
+		if err != nil {
+			warnUser(user, "read playback", err)
+			continue
+		}
 		if snap.LastKind == "" {
 			continue // nothing active to keep alive
 		}
-		s, ok := kvStore{}.Load(u.Username)
-		if !ok || s.Dead || auth.NeedsRefresh(s, nowUnix) {
+		s, ok, err := (kvStore{}).Load(user)
+		if err != nil {
+			warnUser(user, "read token", err)
+			continue
+		}
+		if !ok || !binding.Matches(s) || s.Dead || auth.NeedsRefresh(s, now.Unix()) {
 			continue // no usable access token, the report path refreshes on the next action
 		}
-		ps := loadPresence(u.Username)
+		ps, _, err := loadPresence(user)
+		if err != nil {
+			warnUser(user, "read presence", err)
+			continue
+		}
 		if ps.SessionToken == "" {
 			continue // no session, nothing to keep alive or clear, only the report path creates one
 		}
 		desired := presence.Desired{Seq: snap.Seq, Kind: snap.LastKind, Act: snap.LastAct}
 		creds := presence.Creds{Access: s.Access, ClientID: s.ClientID}
-		ps, err := presence.Reconcile(u.Username, desired, ps, discord.Publisher{D: hostDoer{}}, creds, nowMs)
+		ps, err = presence.Reconcile(user, desired, ps, discord.Publisher{D: hostDoer{}}, creds, now.UnixMilli())
 		if err != nil {
-			pdk.Log(pdk.LogWarn, "navirpc: tick for "+u.Username+" failed: "+err.Error())
+			warnUser(user, "tick", err)
 		}
-		savePresence(u.Username, ps)
+		if err := savePresence(user, ps); err != nil {
+			warnUser(user, "save presence result", err)
+		}
 	}
 	return nil
 }
@@ -297,11 +308,19 @@ func configuredArtProviders() []art.ProviderConfig {
 }
 
 func (plugin) IsAuthorized(r scrobbler.IsAuthorizedRequest) (bool, error) {
-	if _, ok := findUser(r.Username); !ok {
+	binding, ok := readBindings().Active[r.Username]
+	if !ok {
 		return false, nil
 	}
-	s, ok := kvStore{}.Load(r.Username)
-	return ok && !s.Dead && s.Refresh != "", nil
+	s, ok, err := (kvStore{}).Load(r.Username)
+	if err != nil {
+		return false, err
+	}
+	return ok && binding.Matches(s) && !s.Dead, nil
+}
+
+func warnUser(user, op string, err error) {
+	pdk.Log(pdk.LogWarn, "navirpc: "+op+" for "+user+": "+err.Error())
 }
 
 func (plugin) NowPlaying(scrobbler.NowPlayingRequest) error { return nil }

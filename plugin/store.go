@@ -3,40 +3,53 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 
 	"atrophy/navirpc/internal/auth"
 	"atrophy/navirpc/internal/presence"
 	"github.com/navidrome/navidrome/plugins/pdk/go/host"
-	"github.com/navidrome/navidrome/plugins/pdk/go/pdk"
 )
 
 // kvStore adapts navidrome's kv-store to auth.TokenStore, keyed per navidrome user.
 type kvStore struct{}
 
-func (kvStore) Load(username string) (auth.Stored, bool) {
-	b, ok, err := host.KVStoreGet("token:" + username)
-	if err != nil || !ok {
-		return auth.Stored{}, false
-	}
+func (kvStore) Load(username string) (auth.Stored, bool, error) {
 	var s auth.Stored
-	if json.Unmarshal(b, &s) != nil {
-		return auth.Stored{}, false
+	ok, err := loadRecord("token:"+username, &s, "Seed", "Refresh", "ClientID", "Access", "ExpiresAt", "Dead")
+	if err != nil || !ok {
+		return auth.Stored{}, false, err
 	}
-	return s, true
+	// old init wrote this for blank config, there's no rotation here to lose
+	if s == (auth.Stored{ClientID: centralClientID}) {
+		return s, true, nil
+	}
+	if s.Seed == "" || s.Refresh == "" || s.ClientID == "" {
+		return auth.Stored{}, false, errors.New("incomplete token record")
+	}
+	return s, true, nil
 }
 
 func (kvStore) Save(username string, s auth.Stored) error {
-	b, err := json.Marshal(s)
-	if err != nil {
-		return err
-	}
-	return host.KVStoreSet("token:"+username, b)
+	return saveRecord("token:"+username, s)
 }
 
-// per-user state is split by owner. the playback key is the report path's snapshot, only
-// it writes it, the presence key is the shared publish state the scheduler tick also updates.
-// keeping them separate is what lets the tick run without a lock
+type boundTokenStore struct {
+	kvStore
+	binding auth.Binding
+}
+
+func (s boundTokenStore) Load(username string) (auth.Stored, bool, error) {
+	cur, ok, err := s.kvStore.Load(username)
+	if err != nil || !ok {
+		return cur, ok, err
+	}
+	if !s.binding.Matches(cur) {
+		return auth.Stored{}, false, errors.New("stored token belongs to a different binding")
+	}
+	return cur, true, nil
+}
 
 // the report path's state, the presence snapshot plus the art memo for the current
 // album. the memo keeps misses too, the cover isnt going to appear on the fifth ask
@@ -46,48 +59,57 @@ type playbackState struct {
 	ArtURL string
 }
 
-func loadSnapshot(username string) playbackState {
+func loadSnapshot(username string) (playbackState, bool, error) {
 	var st playbackState
-	if b, ok, err := host.KVStoreGet("playback:" + username); err == nil && ok {
-		json.Unmarshal(b, &st) //nolint:errcheck // corrupt bytes must read as empty state, theres no error path out of a report
+	ok, err := loadRecord("playback:"+username, &st, "Seq", "PendingClearAt", "LastKind", "LastAct", "ArtKey", "ArtURL")
+	if err != nil || !ok {
+		return playbackState{}, false, err
 	}
-	return st
+	return st, true, nil
 }
 
-// a failed save here loses desired state, and a failed presence save can lose the live session.
-// nothing can retry these
-func saveSnapshot(username string, st playbackState) {
-	b, err := json.Marshal(st)
-	if err == nil {
-		err = host.KVStoreSet("playback:"+username, b)
-	}
-	if err != nil {
-		pdk.Log(pdk.LogWarn, "navirpc: could not persist playback for "+username+": "+err.Error())
-	}
+func saveSnapshot(username string, st playbackState) error {
+	return saveRecord("playback:"+username, st)
 }
 
-func listKeys(prefix string) ([]string, error) {
-	return host.KVStoreList(prefix)
-}
-
-func deleteKey(key string) {
-	_ = host.KVStoreDelete(key)
-}
-
-func loadPresence(username string) presence.PubState {
+func loadPresence(username string) (presence.PubState, bool, error) {
 	var ps presence.PubState
-	if b, ok, err := host.KVStoreGet("presence:" + username); err == nil && ok {
-		json.Unmarshal(b, &ps) //nolint:errcheck // dont error out here, a wedged record would stick forever, nothing else deletes this key
+	ok, err := loadRecord("presence:"+username, &ps, "SessionToken")
+	if err != nil || !ok {
+		return presence.PubState{}, false, err
 	}
-	return ps
+	return ps, true, nil
 }
 
-func savePresence(username string, ps presence.PubState) {
-	b, err := json.Marshal(ps)
-	if err == nil {
-		err = host.KVStoreSet("presence:"+username, b)
+func savePresence(username string, ps presence.PubState) error {
+	return saveRecord("presence:"+username, ps)
+}
+
+func loadRecord(key string, dst any, required ...string) (bool, error) {
+	b, ok, err := host.KVStoreGet(key)
+	if err != nil || !ok {
+		return false, err
 	}
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(b, &fields) != nil || fields == nil {
+		return false, errors.New("invalid kv record")
+	}
+	for _, name := range required {
+		raw := fields[name]
+		if raw == nil || bytes.Equal(raw, []byte("null")) {
+			return false, errors.New("incomplete kv record")
+		}
+	}
+	if json.Unmarshal(b, dst) != nil {
+		return false, errors.New("invalid kv record")
+	}
+	return true, nil
+}
+
+func saveRecord(key string, record any) error {
+	b, err := json.Marshal(record)
 	if err != nil {
-		pdk.Log(pdk.LogWarn, "navirpc: could not persist presence for "+username+": "+err.Error())
+		return err
 	}
+	return host.KVStoreSet(key, b)
 }

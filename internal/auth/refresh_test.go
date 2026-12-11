@@ -9,10 +9,11 @@ type fakeStore struct {
 	s       Stored
 	ok      bool
 	saved   *Stored
+	loadErr error
 	saveErr error
 }
 
-func (f *fakeStore) Load(string) (Stored, bool) { return f.s, f.ok }
+func (f *fakeStore) Load(string) (Stored, bool, error) { return f.s, f.ok, f.loadErr }
 func (f *fakeStore) Save(_ string, s Stored) error {
 	if f.saveErr != nil {
 		return f.saveErr
@@ -33,6 +34,16 @@ type fakeRefresher struct {
 func (f *fakeRefresher) Refresh(string, string) (string, string, int64, error) {
 	f.calls++
 	return f.access, f.refresh, f.expiresIn, f.err
+}
+
+func TestEnsureFresh_ReadFailureDoesNotRefresh(t *testing.T) {
+	readErr := errors.New("read failed")
+	store := &fakeStore{s: Stored{Refresh: "r"}, ok: true, loadErr: readErr}
+	rf := &fakeRefresher{}
+	got, err := EnsureFresh("u", store, rf, 100)
+	if !errors.Is(err, readErr) || got != (Stored{}) || rf.calls != 0 {
+		t.Fatalf("refresh after failed read: err=%v calls=%d", err, rf.calls)
+	}
 }
 
 func TestEnsureFresh_ValidTokenNoRefresh(t *testing.T) {
