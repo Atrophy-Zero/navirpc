@@ -23,9 +23,16 @@ func TestDecodeGrant_BadLifetimeKeepsRotation(t *testing.T) {
 	}
 }
 
+func TestDecodeGrant_BlankBearerKeepsRotation(t *testing.T) {
+	access, refresh, exp, err := decodeGrant([]byte(`{"refresh_token":"r2","access_token":" \t","expires_in":7200}`))
+	if err == nil || access != "" || refresh != "r2" || exp != 0 {
+		t.Fatalf("blank bearer lost a rotation or escaped decode: %v", err)
+	}
+}
+
 func TestDecodeGrant_RotationIsOptional(t *testing.T) {
-	access, refresh, exp, err := decodeGrant([]byte(`{"access_token":"at","expires_in":604800}`))
-	if err != nil || access != "at" || refresh != "" || exp != 604800 {
+	access, refresh, exp, err := decodeGrant([]byte(`{"access_token":"at.+/_-=","expires_in":604800}`))
+	if err != nil || access != "at.+/_-=" || refresh != "" || exp != 604800 {
 		t.Fatalf("valid bearer without rotation: err=%v", err)
 	}
 }

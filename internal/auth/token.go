@@ -1,5 +1,7 @@
 package auth
 
+import "strings"
+
 const refreshMarginSec = 3600
 
 type Stored struct {
@@ -31,8 +33,12 @@ func Adopt(store TokenStore, user, seed, clientID string) error {
 	return store.Save(user, *Reconcile(seed, clientID, nil))
 }
 
+func HasBearer(access string) bool {
+	return strings.TrimSpace(access) != ""
+}
+
 func UsableBearer(s Stored, now int64) bool {
-	return !s.Dead && s.Access != "" && now < s.ExpiresAt
+	return !s.Dead && HasBearer(s.Access) && now < s.ExpiresAt
 }
 
 func NeedsRefresh(s Stored, now int64) bool {

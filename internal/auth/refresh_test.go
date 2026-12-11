@@ -112,6 +112,15 @@ func TestEnsureFresh_PartialRotation(t *testing.T) {
 	}
 }
 
+func TestEnsureFresh_BlankBearerKeepsRotation(t *testing.T) {
+	store := &fakeStore{ok: true, s: Stored{Refresh: "r1", Access: "old", ExpiresAt: 110}}
+	rf := &fakeRefresher{access: " \t", refresh: "r2", expiresIn: 7200}
+	got, err := EnsureFresh("u", store, rf, 100)
+	if err == nil || got != (Stored{}) || store.s != (Stored{Refresh: "r2", Access: "old", ExpiresAt: 110}) {
+		t.Fatalf("blank bearer lost a rotation or escaped refresh: %v", err)
+	}
+}
+
 func TestEnsureFresh_OverflowingLifetime(t *testing.T) {
 	store := &fakeStore{ok: true, s: Stored{Refresh: "r1"}}
 	rf := &fakeRefresher{access: "at", refresh: "r2", expiresIn: 100}

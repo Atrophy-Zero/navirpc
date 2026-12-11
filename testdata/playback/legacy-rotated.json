@@ -1,0 +1,32 @@
+{
+  "token:u": {
+    "Seed": "seed",
+    "Refresh": "rotated",
+    "ClientID": "app",
+    "Access": "prior",
+    "ExpiresAt": 9000,
+    "Dead": false
+  },
+  "presence:u": {
+    "PublishedSeq": 8,
+    "SessionToken": "old-handle",
+    "LastPublishMs": 58000,
+    "PublishTimes": [50000, 58000],
+    "BackoffUntil": 60000,
+    "RateLimitedUntil": 65000,
+    "Fails": 1
+  },
+  "playback:u": {
+    "Seq": 8,
+    "PendingClearAt": 0,
+    "LastKind": "play",
+    "LastAct": {
+      "Name": "Old artist",
+      "Details": "Old song",
+      "Platform": "desktop",
+      "Start": 51000
+    },
+    "ArtKey": "",
+    "ArtURL": ""
+  }
+}

@@ -54,7 +54,7 @@ func decodeGrant(body []byte) (access, rotated string, lifetime int64, err error
 			return "", "", 0, errors.New("invalid refresh token in reply")
 		}
 	}
-	if json.Unmarshal(fields["access_token"], &access) != nil || access == "" ||
+	if json.Unmarshal(fields["access_token"], &access) != nil || !auth.HasBearer(access) ||
 		json.Unmarshal(fields["expires_in"], &lifetime) != nil || lifetime <= 0 {
 		return "", rotated, 0, errors.New("invalid bearer in refresh reply")
 	}

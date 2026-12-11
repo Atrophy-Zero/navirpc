@@ -71,6 +71,7 @@ func TestUsableBearer(t *testing.T) {
 		{"at expiry", Stored{Access: "at", ExpiresAt: 100}, false},
 		{"dead binding", Stored{Access: "at", ExpiresAt: 101, Dead: true}, false},
 		{"empty access", Stored{ExpiresAt: 101}, false},
+		{"blank access", Stored{Access: " \t", ExpiresAt: 101}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := UsableBearer(tc.s, 100); got != tc.want {

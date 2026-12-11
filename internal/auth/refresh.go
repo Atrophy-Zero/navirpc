@@ -53,7 +53,7 @@ func EnsureFresh(userID string, store TokenStore, rf Refresher, now int64) (Stor
 	if newRefresh != "" {
 		next.Refresh = newRefresh
 	}
-	if err == nil && (access == "" || expiresIn <= 0 || now > math.MaxInt64-expiresIn) {
+	if err == nil && (!HasBearer(access) || expiresIn <= 0 || now > math.MaxInt64-expiresIn) {
 		err = errors.New("invalid bearer in refresh reply")
 	}
 	if err != nil {
