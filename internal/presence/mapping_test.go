@@ -1,6 +1,9 @@
 package presence
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestMap_Templates(t *testing.T) {
 	tk := Track{Title: "Hang 'Em High", Artist: "My Chemical Romance", AlbumArtist: "MCR", Album: "Three Cheers", DurationMs: 200000}
@@ -81,5 +84,66 @@ func TestClock_MapReport(t *testing.T) {
 	r.AtMs = 0
 	if a, ok := MapReport(r, prefs); ok {
 		t.Fatalf("mapped missing source time: %+v", a)
+	}
+}
+
+func TestRenderCard_HeaderFallbackAndBlankLine(t *testing.T) {
+	look, ok := ParseLook(`{"header":"","details":"","details_url":"https://music.test/details"}`)
+	if !ok {
+		t.Fatal("invalid look fixture")
+	}
+	p := look.Prefs()
+	for _, tt := range []struct {
+		track Track
+		name  string
+	}{
+		{Track{Artist: "Air", AlbumArtist: "Air & Co", Title: "Track"}, "Air"},
+		{Track{Artist: " ", AlbumArtist: "Air & Co", Title: "Track"}, "Air & Co"},
+		{Track{Title: "Track"}, "Track"},
+		{Track{}, "Music"},
+	} {
+		a := RenderCard(tt.track, p, 1_000, 0, "")
+		if a.Name != tt.name || a.Details != "" || a.DetailsURL != "" {
+			t.Errorf("header or blank line: %+v", a)
+		}
+	}
+}
+
+func TestRenderCard_BoundsExpandedFields(t *testing.T) {
+	track := Track{Title: strings.Repeat("a", 127) + "🎵b", Album: strings.Repeat("🎵", 17)}
+	image := "https://img.test/" + strings.Repeat("a", 256)
+	p := Prefs{
+		Header: "{track}", Details: "{track}", DetailsURL: "https://music.test/" + strings.Repeat("a", 256),
+		State: "{track}", LargeText: "{track}", SmallText: "{track}", SmallImage: image,
+		Buttons: []Button{{Label: "{album}", URL: "https://music.test"}},
+	}
+	a := RenderCard(track, p, 1_000, 2_000, image)
+	want := strings.Repeat("a", 127)
+	if a.Name != want || a.Details != want || a.State != want || a.LargeText != want || a.SmallText != want {
+		t.Fatalf("text limit: %+v", a)
+	}
+	if a.DetailsURL != "" || a.LargeImage != image || a.SmallImage != image ||
+		len(a.Buttons) != 1 || a.Buttons[0].Label != strings.Repeat("🎵", 16) {
+		t.Fatalf("reference or label limit: %+v", a)
+	}
+}
+
+func TestRenderCard_ComparatorSeesLinksAndArt(t *testing.T) {
+	track := Track{Title: "Blue"}
+	p := Prefs{Details: "{track}", DetailsURL: "https://music.test/one"}
+	a := RenderCard(track, p, 10_000, 20_000, "fallback")
+	b := RenderCard(track, p, 10_001, 20_001, "fallback")
+	b.Buttons = []Button{}
+	if !sameCard(&a, b) {
+		t.Fatal("clock drift or empty buttons changed the card")
+	}
+	p.DetailsURL = "https://music.test/two"
+	if sameCard(&a, RenderCard(track, p, 10_000, 20_000, "fallback")) {
+		t.Fatal("link edit disappeared")
+	}
+	p.DetailsURL = "https://music.test/one"
+	if sameCard(&a, RenderCard(track, p, 10_000, 20_000, "cover")) ||
+		sameCard(&a, RenderCard(track, p, 10_000, 0, "fallback")) {
+		t.Fatal("cover or end change disappeared")
 	}
 }

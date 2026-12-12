@@ -70,4 +70,14 @@ func TestDefaultCard_SharedFixture(t *testing.T) {
 	if p.Type != d.Type || p.Header != d.Header || p.Details != d.Details || p.State != d.State || p.StatusDisplayType != d.StatusDisplayType {
 		t.Fatalf("the default card drifted from the shared fixture: got %+v want %+v", p, d)
 	}
+	r := Report{
+		AtMs: 1_000_000, PositionMs: 60_000, Rate: 2,
+		Track: Track{Title: "Deep Down", Artist: "Saosin", Album: "In Search of Solid Ground", DurationMs: 180_000},
+	}
+	start, end, _, ok := playClock(r)
+	a := RenderCard(r.Track, p, start, end, "")
+	if !ok || a.Type != 2 || a.Platform != "desktop" || a.Name != "Saosin" || a.Details != "Deep Down" ||
+		a.State != "In Search of Solid Ground" || a.StatusDisplayType != 0 || a.Start != 970_000 || a.End != 1_060_000 {
+		t.Fatalf("default card: %+v", a)
+	}
 }

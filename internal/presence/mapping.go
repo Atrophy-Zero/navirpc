@@ -1,6 +1,10 @@
 package presence
 
-import "strings"
+import (
+	"strings"
+
+	"atrophy/navirpc/internal/cardurl"
+)
 
 type Track struct {
 	Title       string
@@ -80,6 +84,72 @@ func mapActivity(t Track, prefs Prefs, start, end int64) Activity {
 		a.Buttons = append(a.Buttons, Button{Label: render(b.Label, t), URL: render(b.URL, t)})
 	}
 	return a
+}
+
+func RenderCard(t Track, p Prefs, start, end int64, image string) Activity {
+	const textLimit, labelLimit, linkLimit = 128, 32, 256
+	values := linkValues(t)
+	text := func(pattern string) string { return bounded(render(pattern, t), textLimit) }
+	link := func(pattern string) string {
+		s, ok := cardurl.Render(pattern, values)
+		if !ok || len(s) > linkLimit {
+			return ""
+		}
+		return s
+	}
+	name := "Music"
+	for _, s := range []string{render(p.Header, t), t.Artist, t.AlbumArtist, t.Title} {
+		if s = strings.TrimSpace(s); s != "" {
+			name = bounded(s, textLimit)
+			break
+		}
+	}
+	// the caller may already have a qualified app asset key, leave it alone
+	a := Activity{
+		Type: activityType(p.Type), Name: name, Platform: "desktop",
+		Details: text(p.Details), State: text(p.State), StatusDisplayType: statusDisplayType(p.StatusDisplayType),
+		Start: start, End: end, LargeImage: image,
+	}
+	if strings.TrimSpace(a.Details) != "" {
+		a.DetailsURL = link(p.DetailsURL)
+	}
+	if strings.TrimSpace(a.State) != "" {
+		a.StateURL = link(p.StateURL)
+	}
+	if image != "" {
+		a.LargeText = text(p.LargeText)
+	}
+	if s, ok := cardurl.RenderHTTPS(p.SmallImage, values); ok {
+		a.SmallImage, a.SmallText = s, text(p.SmallText)
+	}
+	for _, b := range p.Buttons {
+		label := bounded(strings.TrimSpace(render(b.Label, t)), labelLimit)
+		if label == "" {
+			continue
+		}
+		if u := link(b.URL); u != "" {
+			a.Buttons = append(a.Buttons, Button{Label: label, URL: u})
+			if len(a.Buttons) == 2 {
+				break
+			}
+		}
+	}
+	return a
+}
+
+func bounded(s string, limit int) string {
+	s = strings.ToValidUTF8(s, "�")
+	for i, r := range s {
+		cost := 1
+		if r > 0xffff {
+			cost = 2
+		}
+		if limit < cost {
+			return s[:i]
+		}
+		limit -= cost
+	}
+	return s
 }
 
 func render(tmpl string, t Track) string {
