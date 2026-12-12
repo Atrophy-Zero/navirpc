@@ -378,7 +378,7 @@ func TestCutover_RetryKeepsLowerCoverUntilUpgrade(t *testing.T) {
 	h.artwork("card-1", "one", testLogo)
 	h.must(h.step())
 	if front != 1 || search != 0 || len(h.remote.history) != 1 {
-		t.Fatal("an art turn spent more than one request or published")
+		t.Fatalf("first art turn: front=%d search=%d publishes=%d", front, search, len(h.remote.history))
 	}
 	h.drain()
 	first := h.artwork("card-1", "one", testCover)
@@ -390,15 +390,18 @@ func TestCutover_RetryKeepsLowerCoverUntilUpgrade(t *testing.T) {
 	r := releaseReport("playing", "one")
 	r.PositionMs = 19_000
 	h.must(h.PlaybackReport("u", h.now.Unix(), r))
+	if slices.ContainsFunc(h.pending, func(task cutoverTask) bool { return task.queue == artQueue }) {
+		t.Fatalf("progress queued an early retry: %v", h.pending)
+	}
 	h.must(h.Tick(ScheduleID, h.scheduled, true))
-	h.must(h.step())
+	h.nextOn(scanQueue, scanPayload)
 	h.must(h.step())
 	if slices.ContainsFunc(h.pending, func(task cutoverTask) bool { return task.queue == artQueue }) {
-		t.Fatalf("early retry: pending=%v front=%d search=%d publishes=%d", h.pending, front, search, len(h.remote.history))
+		t.Fatalf("scan queued an early retry: %v", h.pending)
 	}
 	h.drain()
 	if front != 1 || search != 1 || len(h.remote.history) != 2 {
-		t.Fatal("ordinary progress repeated work")
+		t.Fatalf("waiting on retry: front=%d search=%d publishes=%d", front, search, len(h.remote.history))
 	}
 	h.advance(1)
 	h.tick()

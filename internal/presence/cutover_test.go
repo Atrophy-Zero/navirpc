@@ -497,6 +497,28 @@ func TestCutover_ScanSavesFailedVisit(t *testing.T) {
 	}
 }
 
+func TestCutover_IdleScanSkipsArtworkGrantRead(t *testing.T) {
+	h := newCutover(t)
+	h.art.Policy.Providers = []string{caaRoute}
+	read, grant := h.ReadBindings, h.HasGrant
+	bindings, grants := 0, 0
+	h.ReadBindings = func() (auth.Bindings, error) {
+		bindings++
+		return read()
+	}
+	h.HasGrant = func(user string) (bool, error) {
+		grants++
+		return grant(user)
+	}
+	h.must(h.Start())
+	h.drain()
+	bindings, grants = 0, 0
+	h.must(h.Execute(scanQueue, []byte(scanPayload)))
+	if bindings != 1 || grants != 0 || len(h.pending) != 1 || h.pending[0].queue != publishLane("u") {
+		t.Fatalf("idle scan: binding reads=%d grant reads=%d wakes=%v", bindings, grants, h.pending)
+	}
+}
+
 func TestCutover_GrantLostDuringRenewal(t *testing.T) {
 	h := newCutover(t)
 	h.Refresh = refreshFunc(func(_, seed string) (string, string, int64, error) {

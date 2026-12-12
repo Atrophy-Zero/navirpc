@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"atrophy/navirpc/internal/auth"
 )
 
 const (
@@ -119,6 +121,29 @@ func (r Runtime) wakeArt(user, epoch, producer string, c artConfig, p artPlay) e
 	return r.wake(epoch, producer+user, artQueue, user)
 }
 
+func (r Runtime) wakeScanArt(user, epoch string, c artConfig, binding auth.Binding) error {
+	s := runtimeStore{r.KV}
+	i, _, err := s.intent(user)
+	if err != nil {
+		return err
+	}
+	play := c.play(i, epoch, 0, r.Now().UnixMilli())
+	if play.stamp.PlaySeq == 0 {
+		return nil
+	}
+	rec, _, err := s.LoadOwner(user)
+	if err != nil || rec.Active == nil || rec.Active.Login.Dead {
+		return err
+	}
+	granted, err := r.HasGrant(user)
+	in := ownerInputs{binding: binding, hasBinding: true, granted: granted, intent: i, intentOK: true}
+	if err != nil || r.Now().UnixMilli() >= play.until || !rec.allowsPlay(rec.Active, in) {
+		return err
+	}
+	play.stamp.Revision = rec.Active.Revision
+	return r.wakeArt(user, epoch, "v2:w:m:", c, play)
+}
+
 type scanCursor struct {
 	After string
 }
@@ -129,13 +154,13 @@ func (r Runtime) scan(epoch string, start time.Time) error {
 	if _, err := s.read(ScanKey, &cursor, "After"); err != nil {
 		return fmt.Errorf("read scan cursor: %w", err)
 	}
-	bindings, err := r.ReadBindings()
+	bindings, bindingsErr := r.ReadBindings()
 	var names []string
 	for user := range bindings.Members {
 		names = append(names, user)
 	}
 	var errs []error
-	errs = append(errs, err)
+	errs = append(errs, bindingsErr)
 	for _, prefix := range []string{IntentPrefix, OwnerPrefix, "token:", "playback:", "presence:"} {
 		keys, err := s.List(prefix)
 		if err != nil {
@@ -149,7 +174,7 @@ func (r Runtime) scan(epoch string, start time.Time) error {
 		}
 	}
 
-	artEnabled := r.artConfig().policyID != ""
+	c := r.artConfig()
 	var visitsAt time.Time
 	after, err := ScanUsers(names, cursor.After, scanPage, func() bool {
 		now := r.Now()
@@ -167,12 +192,8 @@ func (r Runtime) scan(epoch string, start time.Time) error {
 			return err
 		}
 		wakeErr := r.wakeUser(epoch, user, "v2:w:s:")
-		if _, active := bindings.Active[user]; active && artEnabled {
-			c, play, err := r.liveArt(user, epoch)
-			if err != nil {
-				return errors.Join(wakeErr, err)
-			}
-			return errors.Join(wakeErr, r.wakeArt(user, epoch, "v2:w:m:", c, play))
+		if b, active := bindings.Active[user]; bindingsErr == nil && active && c.policyID != "" {
+			return errors.Join(wakeErr, r.wakeScanArt(user, epoch, c, b))
 		}
 		return wakeErr
 	})
