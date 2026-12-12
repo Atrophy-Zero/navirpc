@@ -2,15 +2,17 @@ package art
 
 import (
 	"errors"
-	"strings"
+
+	"atrophy/navirpc/internal/cardurl"
 )
 
 func init() {
 	register("template", func(s map[string]string) (legacyProvider, error) {
-		if s["pattern"] == "" {
-			return nil, errors.New("template provider needs a pattern")
+		t := Template{Pattern: s["pattern"]}
+		if _, ok := t.Reference(Meta{RGID: "group", AlbumID: "release", Artist: "artist", Album: "album"}); !ok {
+			return nil, errors.New("invalid artwork URL pattern")
 		}
-		return Template{Pattern: s["pattern"]}, nil
+		return t, nil
 	})
 }
 
@@ -19,18 +21,11 @@ func init() {
 type Template struct{ Pattern string }
 
 func (t Template) Resolve(m Meta, _ Getter) (string, bool) {
-	if t.Pattern == "" {
-		return "", false
-	}
-	fields := map[string]string{"{rgid}": m.RGID, "{albumid}": m.AlbumID, "{artist}": m.Artist, "{album}": m.Album}
-	out := t.Pattern
-	for ph, val := range fields {
-		if strings.Contains(out, ph) {
-			if val == "" {
-				return "", false
-			}
-			out = strings.ReplaceAll(out, ph, val)
-		}
-	}
-	return out, true
+	return t.Reference(m)
+}
+
+func (t Template) Reference(m Meta) (string, bool) {
+	return cardurl.RenderHTTPS(t.Pattern, map[string]string{
+		"rgid": m.RGID, "albumid": m.AlbumID, "artist": m.Artist, "album": m.Album,
+	})
 }

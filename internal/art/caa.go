@@ -5,6 +5,8 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
+
+	"atrophy/navirpc/internal/cardurl"
 )
 
 func init() {
@@ -44,7 +46,7 @@ func (CAA) request(m Meta) CatalogRequest {
 		switch r.Status {
 		case http.StatusTemporaryRedirect:
 			where := r.Headers["location"]
-			if u, ok := parseReference(where); ok &&
+			if u, ok := cardurl.ParseReference(where); ok &&
 				(u.Scheme == "" || u.Scheme == "http" || u.Scheme == "https") &&
 				(u.Hostname() != "" || !u.IsAbs() && !strings.HasPrefix(where, "//") && u.Path != "") {
 				// the redirect is evidence for the front route, leave the actual fetch to Discord

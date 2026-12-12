@@ -3,11 +3,11 @@ package art
 import "testing"
 
 func TestTemplate(t *testing.T) {
-	tp := Template{Pattern: "https://art/{albumid}.jpg"}
-	if url, ok := tp.Resolve(Meta{AlbumID: "x"}, nil); !ok || url != "https://art/x.jpg" {
+	tp := Template{Pattern: "https://art/{albumid}.jpg?q={artist}"}
+	if url, ok := tp.Reference(Meta{AlbumID: "x/y", Artist: "a&b"}); !ok || url != "https://art/x%2Fy.jpg?q=a%26b" {
 		t.Fatalf("template: ok=%v url=%q", ok, url)
 	}
-	if _, ok := tp.Resolve(Meta{}, nil); ok {
+	if _, ok := tp.Reference(Meta{AlbumID: "x/y"}); ok {
 		t.Fatal("template should miss when a used placeholder has no value")
 	}
 }

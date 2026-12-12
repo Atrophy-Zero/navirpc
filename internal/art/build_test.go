@@ -33,6 +33,14 @@ func TestDefaultProviders_BuildWhole(t *testing.T) {
 	}
 }
 
+func TestBuild_RejectsBadTemplateStructure(t *testing.T) {
+	for _, pattern := range []string{"https://{artist}/cover", "http://example.test/{album}", "https://example.test/{albumartist}"} {
+		if got := Build([]ProviderConfig{{Name: "template", Settings: map[string]string{"pattern": pattern}}}); len(got) != 0 {
+			t.Errorf("accepted template %q", pattern)
+		}
+	}
+}
+
 func TestConfiguredPolicy_OnlyAbsentDefaults(t *testing.T) {
 	for _, raw := range []string{"", "[]", "null", `["itunes",false]`, `["unknown"]`} {
 		if got := ConfiguredPolicy(raw, true); got != "" {

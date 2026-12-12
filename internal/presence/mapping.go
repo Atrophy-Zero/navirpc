@@ -93,6 +93,13 @@ func render(tmpl string, t Track) string {
 	).Replace(tmpl)
 }
 
+func linkValues(t Track) map[string]string {
+	return map[string]string{
+		"track": t.Title, "artist": t.Artist, "albumartist": t.AlbumArtist,
+		"album": t.Album, "albumid": t.AlbumID, "rgid": t.RGID,
+	}
+}
+
 func activityType(kind string) int {
 	switch kind {
 	case "playing":

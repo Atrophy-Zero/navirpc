@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"os"
 	"testing"
+
+	"atrophy/navirpc/internal/cardurl"
 )
 
 // the vectors live outside this package because the connect page reimplements render in ts
@@ -15,6 +17,7 @@ func TestRender_SharedVectors(t *testing.T) {
 		t.Fatalf("shared vectors unreadable: %v", err)
 	}
 	var vs []struct {
+		Mode     string            `json:"mode"`
 		Template string            `json:"template"`
 		Fixture  map[string]string `json:"fixture"`
 		Expected string            `json:"expected"`
@@ -31,7 +34,16 @@ func TestRender_SharedVectors(t *testing.T) {
 			Album: v.Fixture["album"], Title: v.Fixture["track"],
 			AlbumID: v.Fixture["albumid"], RGID: v.Fixture["rgid"],
 		}
-		if got := render(v.Template, tk); got != v.Expected {
+		var got string
+		switch v.Mode {
+		case "":
+			got = render(v.Template, tk)
+		case "url":
+			got, _ = cardurl.Render(v.Template, linkValues(tk))
+		default:
+			t.Fatalf("unknown vector mode: %q", v.Mode)
+		}
+		if got != v.Expected {
 			t.Errorf("vector %q: got %q want %q", v.Template, got, v.Expected)
 		}
 	}

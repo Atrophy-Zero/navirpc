@@ -28,5 +28,23 @@
     "template": "",
     "fixture": { "artist": "Saosin" },
     "expected": ""
+  },
+  {
+    "mode": "url",
+    "template": "https://music.test/{album}?q={albumartist}&id={albumid}#{static}",
+    "fixture": { "album": "A/B", "albumartist": "A&B=C", "albumid": "x" },
+    "expected": ""
+  },
+  {
+    "mode": "url",
+    "template": "https://music.test/{album}?q={albumartist}&id={albumid}#cover",
+    "fixture": { "album": "A/B", "albumartist": "A&B=C", "albumid": "x" },
+    "expected": "https://music.test/A%2FB?q=A%26B%3DC&id=x#cover"
+  },
+  {
+    "mode": "url",
+    "template": "https://music.test/{bogus}",
+    "fixture": { "artist": "Saosin" },
+    "expected": ""
   }
 ]

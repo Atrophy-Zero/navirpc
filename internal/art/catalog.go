@@ -5,11 +5,12 @@ import (
 	"encoding/hex"
 	"net"
 	"net/http"
-	"net/url"
 	"strconv"
 	"strings"
 	"time"
 	"unicode"
+
+	"atrophy/navirpc/internal/cardurl"
 )
 
 type Outcome uint8
@@ -156,27 +157,13 @@ func albumScore(artist, album, otherArtist, otherAlbum string) int {
 	return 0
 }
 
-func parseReference(raw string) (*url.URL, bool) {
-	if raw == "" || strings.ContainsFunc(raw, func(r rune) bool {
-		return r == '\\' || unicode.IsSpace(r) || unicode.IsControl(r)
-	}) {
-		return nil, false
-	}
-	u, err := url.Parse(raw)
-	if err != nil || u.User != nil {
-		return nil, false
-	}
-	_, err = url.QueryUnescape(u.RawQuery)
-	return u, err == nil
-}
-
 func httpsImage(raw string) bool {
-	u, ok := parseReference(raw)
-	return ok && u.Scheme == "https" && u.Hostname() != ""
+	u, ok := cardurl.ParseWeb(raw)
+	return ok && u.Scheme == "https"
 }
 
 func publicImage(raw string) bool {
-	u, ok := parseReference(raw)
+	u, ok := cardurl.ParseWeb(raw)
 	if !ok || u.Scheme != "https" {
 		return false
 	}
