@@ -8,7 +8,7 @@ import (
 	"strings"
 )
 
-var lastFMImagePath = regexp.MustCompile(`^/i/u/(?:ar[0-9]+|[0-9]+x[0-9]+)/[0-9a-fA-F]{32}\.(?:jpg|png)$`)
+var lastFMImagePath = regexp.MustCompile(`^/i/u/(?:ar[0-9]+|[0-9]+x[0-9]+|34s|64s|174s)/[0-9a-fA-F]{32}\.(?:jpg|png)$`)
 
 func init() {
 	registerCatalog("lastfm", prepareLastFM)
@@ -61,9 +61,8 @@ func prepareLastFM(m Meta, in CatalogInputs) CatalogRequest {
 				incomplete = true
 				continue
 			}
-			const placeholder = "2a96cbd8b46e442fc41c2b86b821562f"
 			score, image := sizes[img.Size], *img.URL
-			if score > best && catalogImage(image) && !strings.Contains(strings.ToLower(image), placeholder) {
+			if score > best && catalogImage(image) && !lastFMPlaceholder(image) {
 				best, result = score, Result{State: Hit, URL: image}
 			}
 		}
@@ -72,4 +71,9 @@ func prepareLastFM(m Meta, in CatalogInputs) CatalogRequest {
 		}
 		return result
 	})
+}
+
+func lastFMPlaceholder(image string) bool {
+	const placeholder = "2a96cbd8b46e442fc41c2b86b821562f"
+	return strings.Contains(strings.ToLower(image), placeholder)
 }

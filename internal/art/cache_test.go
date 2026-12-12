@@ -254,14 +254,20 @@ func TestCatalogCache_PublicCoversRoundTrip(t *testing.T) {
 	for _, tt := range []struct {
 		provider, image string
 		reply           Reply
+		unshared        []string
 	}{
 		{
 			"itunes", "https://is1-ssl.mzstatic.com/image/thumb/fixture/100x100bb.jpg",
 			iTunesCover("Blue", "https://is1-ssl.mzstatic.com/image/thumb/fixture/100x100bb.jpg"),
+			[]string{"https://is1-ssl.mzstatic.com/other/fixture/100x100bb.jpg"},
 		},
 		{
-			"lastfm", "https://lastfm.freetls.fastly.net/i/u/ar0/818148bf682d429dc21b59a73ef6f68e.png",
-			Reply{Status: 200, Body: []byte(`{"album":{"name":"Blue","artist":"Air","image":[{"#text":"https://lastfm.freetls.fastly.net/i/u/ar0/818148bf682d429dc21b59a73ef6f68e.png"}]}}`)},
+			"lastfm", "https://lastfm.freetls.fastly.net/i/u/174s/3b54885952161aaea4ce2965b2db1638.png",
+			Reply{Status: 200, Body: []byte(`{"album":{"name":"Blue","artist":"Air","image":[{"#text":"https://lastfm.freetls.fastly.net/i/u/174s/3b54885952161aaea4ce2965b2db1638.png"}]}}`)},
+			[]string{
+				"https://lastfm.freetls.fastly.net/other/174s/3b54885952161aaea4ce2965b2db1638.png",
+				"https://lastfm.freetls.fastly.net/i/u/ar0/2a96cbd8b46e442fc41c2b86b821562f.png",
+			},
 		},
 	} {
 		t.Run(tt.provider, func(t *testing.T) {
@@ -283,9 +289,15 @@ func TestCatalogCache_PublicCoversRoundTrip(t *testing.T) {
 			if got := restored.Plan([]CatalogSlot{slot}, 3_000, cacheFallback); got.Image != cacheFallback || got.LookupIndex != -1 {
 				t.Fatalf("disabled sharing used a public row: %+v", got)
 			}
-			forged := bytes.ReplaceAll(raw, []byte(tt.image), []byte(tt.image+"?signature=fixture"))
-			if _, err := DecodeCatalogCache(forged); err == nil {
-				t.Fatal("stored signed cover passed shared admission")
+			for _, image := range append(tt.unshared, tt.image+"?signature=fixture") {
+				forged := bytes.ReplaceAll(raw, []byte(tt.image), []byte(image))
+				if _, err := DecodeCatalogCache(forged); err == nil {
+					t.Fatalf("unqualified stored cover: %s", image)
+				}
+				o := CatalogObservation{source: tt.provider, key: req.key, result: Result{State: Hit, URL: image}}
+				if b, err := cache.Record(o.WithSharing(true), 3_000); err != nil || b != nil {
+					t.Fatalf("unqualified cover persisted: %s: %d bytes, %v", image, len(b), err)
+				}
 			}
 		})
 	}

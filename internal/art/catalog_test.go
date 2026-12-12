@@ -100,7 +100,8 @@ func TestITunes_StorefrontChangesRequestAndKey(t *testing.T) {
 	legacy := request("")
 	gb := request(" gb ")
 	us := request("US")
-	if legacy.key != catalogKey("itunes", []string{"Air", "Blue", "album", "music", "5"}) ||
+	const legacyKey = "itunes:d2bdb130b5c06c570fe8942469a2f263a7131a1d4d7fdc89ba5097d72d0d0910"
+	if legacy.key != legacyKey ||
 		gb.key != request("GB").key || gb.key == legacy.key || gb.key == us.key {
 		t.Fatal("storefront keys lost their scope")
 	}

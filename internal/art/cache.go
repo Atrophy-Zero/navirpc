@@ -161,7 +161,7 @@ func shareableCover(source, key, raw string) bool {
 		asset, ok := strings.CutPrefix(u.Path, "/image/thumb/")
 		return strings.EqualFold(u.Hostname(), "is1-ssl.mzstatic.com") && ok && asset != ""
 	case "lastfm":
-		return strings.EqualFold(u.Hostname(), "lastfm.freetls.fastly.net") && lastFMImagePath.MatchString(u.Path)
+		return strings.EqualFold(u.Hostname(), "lastfm.freetls.fastly.net") && lastFMImagePath.MatchString(u.Path) && !lastFMPlaceholder(u.Path)
 	default:
 		return false
 	}
