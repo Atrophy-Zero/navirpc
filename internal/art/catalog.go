@@ -62,9 +62,15 @@ type CatalogObservation struct {
 	source string
 	key    string
 	result Result
+	share  bool
 }
 
 func (o CatalogObservation) Result() Result { return o.result }
+
+func (o CatalogObservation) WithSharing(allowed bool) CatalogObservation {
+	o.share = allowed
+	return o
+}
 
 func PrepareCatalog(name string, m Meta, inputs CatalogInputs) CatalogRequest {
 	if factory := catalogs[name]; factory != nil {
@@ -74,6 +80,10 @@ func PrepareCatalog(name string, m Meta, inputs CatalogInputs) CatalogRequest {
 }
 
 func catalogRequest(source string, identity []string, lookup func(Fetch) Result) CatalogRequest {
+	return CatalogRequest{source: source, key: catalogKey(source, identity), lookup: lookup}
+}
+
+func catalogKey(source string, identity []string) string {
 	var key []byte
 	for _, part := range identity {
 		key = strconv.AppendInt(key, int64(len(part)), 10)
@@ -81,7 +91,7 @@ func catalogRequest(source string, identity []string, lookup func(Fetch) Result)
 		key = append(key, part...)
 	}
 	hash := sha256.Sum256(key)
-	return CatalogRequest{source: source, key: source + ":" + hex.EncodeToString(hash[:]), lookup: lookup}
+	return source + ":" + hex.EncodeToString(hash[:])
 }
 
 func (r CatalogRequest) Resolve(fetch Fetch) CatalogObservation {

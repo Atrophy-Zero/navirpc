@@ -7,8 +7,6 @@ import (
 	"math"
 	"slices"
 	"strings"
-
-	"atrophy/navirpc/internal/cardurl"
 )
 
 const (
@@ -26,18 +24,24 @@ type CatalogCache struct {
 }
 
 type catalogSnapshot struct {
-	Version   int              `json:"v"`
-	Entries   []catalogEntry   `json:"entries,omitempty"`
-	Cooldowns map[string]int64 `json:"cooldowns,omitempty"`
+	Version   int               `json:"v"`
+	Entries   []CatalogEvidence `json:"entries,omitempty"`
+	Cooldowns map[string]int64  `json:"cooldowns,omitempty"`
 }
 
-type catalogEntry struct {
+type CatalogEvidence struct {
 	Key       string  `json:"key"`
 	State     Outcome `json:"state"`
 	URL       string  `json:"url,omitempty"`
 	DueMs     int64   `json:"due"`
 	ExpiresMs int64   `json:"expires"`
 	Failures  int     `json:"failures,omitzero"`
+}
+
+type CatalogSlot struct {
+	Request CatalogRequest
+	Current CatalogEvidence
+	Share   bool
 }
 
 type CatalogPlan struct {
@@ -47,15 +51,21 @@ type CatalogPlan struct {
 	RecheckMs   int64
 }
 
-// Plan takes the currently permitted requests in order. An index of -1 means no
-// catalog choice at that boundary. RecheckMs is zero when nothing is waiting
-func (c CatalogCache) Plan(requests []CatalogRequest, nowMs int64, fallback string) CatalogPlan {
+// Plan takes permitted slots in order. Pass current evidence only after checking the listener's play
+// stamp. A -1 index means no choice at that boundary, a zero recheck means nothing is waiting
+func (c CatalogCache) Plan(slots []CatalogSlot, nowMs int64, fallback string) CatalogPlan {
 	p := CatalogPlan{Image: fallback, ImageIndex: -1, LookupIndex: -1}
-	for i, req := range requests {
+	for i, slot := range slots {
+		req := slot.Request
 		if req.key == "" {
 			continue
 		}
-		e := c.entry(req.key, nowMs)
+		var e CatalogEvidence
+		if slot.Current.activeFor(req.key, nowMs) {
+			e = slot.Current
+		} else if slot.Share {
+			e = c.entry(req.key, nowMs)
+		}
 		if e.State == Hit {
 			p.Image, p.ImageIndex = e.URL, i
 			p.recheck(e.ExpiresMs)
@@ -76,13 +86,13 @@ func (p *CatalogPlan) recheck(at int64) {
 	}
 }
 
-func (c CatalogCache) entry(key string, nowMs int64) catalogEntry {
+func (c CatalogCache) entry(key string, nowMs int64) CatalogEvidence {
 	for _, e := range c.data.Entries {
 		if e.Key == key && e.ExpiresMs > nowMs {
 			return e
 		}
 	}
-	return catalogEntry{}
+	return CatalogEvidence{}
 }
 
 func DecodeCatalogCache(b []byte) (CatalogCache, error) {
@@ -94,7 +104,7 @@ func DecodeCatalogCache(b []byte) (CatalogCache, error) {
 	}
 	seen := make(map[string]bool, len(d.Entries))
 	for _, e := range d.Entries {
-		if !e.valid() || seen[e.Key] {
+		if !e.validShared() || seen[e.Key] {
 			return CatalogCache{}, badCache
 		}
 		seen[e.Key] = true
@@ -107,17 +117,29 @@ func DecodeCatalogCache(b []byte) (CatalogCache, error) {
 	return CatalogCache{data: d}, nil
 }
 
-func (e catalogEntry) valid() bool {
+func (e CatalogEvidence) validShared() bool {
 	source, digest, _ := strings.Cut(e.Key, ":")
-	if catalogs[source] == nil || len(digest) != hex.EncodedLen(32) || e.DueMs <= 0 || e.ExpiresMs < e.DueMs {
+	if catalogs[source] == nil || len(digest) != hex.EncodedLen(32) || !e.valid() {
 		return false
 	}
 	if _, err := hex.DecodeString(digest); err != nil {
 		return false
 	}
+	return e.State != Hit || sharedCAAFront(e.Key, e.URL)
+}
+
+func (e CatalogEvidence) activeFor(key string, nowMs int64) bool {
+	return key != "" && e.Key == key && e.ExpiresMs > nowMs && e.valid() &&
+		(e.State != Hit || catalogImage(e.URL))
+}
+
+func (e CatalogEvidence) valid() bool {
+	if e.DueMs <= 0 || e.ExpiresMs < e.DueMs {
+		return false
+	}
 	switch e.State {
 	case Hit:
-		return e.Failures == 0 && e.ExpiresMs == e.DueMs && cacheableImage(e.URL)
+		return e.URL != "" && e.Failures == 0 && e.ExpiresMs == e.DueMs
 	case Miss:
 		return e.URL == "" && e.Failures == 0 && e.ExpiresMs == e.DueMs
 	case Temporary:
@@ -127,18 +149,14 @@ func (e catalogEntry) valid() bool {
 	}
 }
 
-// Record returns the whole bounded snapshot for the serial writer, or nil when
-// the observation can't be shared. A failed KV write still belongs to the caller
-func (c *CatalogCache) Record(o CatalogObservation, nowMs int64) ([]byte, error) {
+// Evidence keeps a lookup usable on the current play even when it can't go in the shared cache
+func (o CatalogObservation) Evidence(previous CatalogEvidence, nowMs int64) CatalogEvidence {
 	if o.key == "" {
-		return nil, nil
+		return CatalogEvidence{}
 	}
-	e := catalogEntry{Key: o.key, State: o.result.State}
+	e := CatalogEvidence{Key: o.key, State: o.result.State}
 	switch o.result.State {
 	case Hit:
-		if len(o.result.URL) > catalogMaxBytes || !cacheableImage(o.result.URL) {
-			return nil, nil
-		}
 		e.URL = o.result.URL
 		e.DueMs = catalogDeadline(nowMs, catalogHitMs)
 		e.ExpiresMs = e.DueMs
@@ -146,12 +164,31 @@ func (c *CatalogCache) Record(o CatalogObservation, nowMs int64) ([]byte, error)
 		e.DueMs = catalogDeadline(nowMs, catalogMissMs)
 		e.ExpiresMs = e.DueMs
 	case Temporary:
-		old := c.entry(o.key, nowMs)
-		e.Failures = min(old.Failures+1, len(catalogBackoffMs))
+		e.Failures = 1
+		if previous.State == Temporary && previous.activeFor(o.key, nowMs) {
+			e.Failures = min(previous.Failures+1, len(catalogBackoffMs))
+		}
 		e.DueMs = catalogDeadline(nowMs, max(catalogBackoffMs[e.Failures-1], o.result.WaitMs))
 		// a retry coming due doesnt erase the last failure, otherwise every retry starts at 15s
 		e.ExpiresMs = catalogDeadline(e.DueMs, catalogHitMs)
 	default:
+		return CatalogEvidence{}
+	}
+	return e
+}
+
+// Record returns the whole bounded snapshot for the serial writer, or nil when there's no change
+func (c *CatalogCache) Record(o CatalogObservation, nowMs int64) ([]byte, error) {
+	var row CatalogEvidence
+	if o.share && (o.result.State != Hit || sharedCAAFront(o.key, o.result.URL)) {
+		row = o.Evidence(c.entry(o.key, nowMs), nowMs)
+	}
+	var cooldown int64
+	if o.result.State == Temporary && o.source != "" && o.result.WaitMs > 0 {
+		cooldown = catalogDeadline(nowMs, o.result.WaitMs)
+	}
+	// back off still applies to the next album, even with sharing off
+	if row.Key == "" && cooldown <= c.data.Cooldowns[o.source] {
 		return nil, nil
 	}
 	next := catalogSnapshot{Version: catalogCacheVersion, Cooldowns: make(map[string]int64)}
@@ -160,15 +197,17 @@ func (c *CatalogCache) Record(o CatalogObservation, nowMs int64) ([]byte, error)
 			next.Cooldowns[source] = until
 		}
 	}
-	if o.result.State == Temporary && o.result.WaitMs > 0 {
-		next.Cooldowns[o.source] = max(next.Cooldowns[o.source], catalogDeadline(nowMs, o.result.WaitMs))
+	if cooldown > nowMs {
+		next.Cooldowns[o.source] = max(next.Cooldowns[o.source], cooldown)
 	}
 	for _, old := range c.data.Entries {
-		if old.Key != e.Key && old.ExpiresMs > nowMs {
+		if old.Key != row.Key && old.ExpiresMs > nowMs {
 			next.Entries = append(next.Entries, old)
 		}
 	}
-	next.Entries = append(next.Entries, e)
+	if row.Key != "" {
+		next.Entries = append(next.Entries, row)
+	}
 	next.Entries = slices.Delete(next.Entries, 0, max(0, len(next.Entries)-catalogMaxEntries))
 	b, err := next.bounded()
 	if err != nil || b == nil {
@@ -197,15 +236,6 @@ func (d *catalogSnapshot) bounded() ([]byte, error) {
 	}
 	d.Entries = slices.Delete(d.Entries, 0, drop)
 	return json.Marshal(d)
-}
-
-func cacheableImage(raw string) bool {
-	u, ok := cardurl.ParseWeb(raw)
-	if !ok || u.Scheme != "https" || !catalogHostname(u.Hostname()) {
-		return false
-	}
-	// leave query-bearing refs out of KV, no good way to tell a harmless option from a signature here
-	return u.RawQuery == "" && !u.ForceQuery && u.Fragment == ""
 }
 
 func catalogDeadline(now, wait int64) int64 {

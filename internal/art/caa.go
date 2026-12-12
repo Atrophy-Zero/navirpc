@@ -9,9 +9,14 @@ import (
 	"atrophy/navirpc/internal/cardurl"
 )
 
+const (
+	caaSource = "coverartarchive"
+	caaFront  = "https://coverartarchive.org/release-group/"
+)
+
 func init() {
-	register("coverartarchive", func(map[string]string) (legacyProvider, error) { return legacyCAA{}, nil })
-	registerCatalog("coverartarchive", prepareCAA)
+	register(caaSource, func(map[string]string) (legacyProvider, error) { return legacyCAA{}, nil })
+	registerCatalog(caaSource, prepareCAA)
 }
 
 // the default provider when art is on, Cover Art Archive by release-group mbid.
@@ -21,7 +26,7 @@ func (legacyCAA) Resolve(m Meta, _ Getter) (string, bool) {
 	if m.RGID == "" {
 		return "", false
 	}
-	return "https://coverartarchive.org/release-group/" + m.RGID + "/front", true
+	return caaFront + m.RGID + "/front", true
 }
 
 var groupID = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
@@ -31,8 +36,8 @@ func prepareCAA(m Meta, _ CatalogInputs) CatalogRequest {
 		return CatalogRequest{}
 	}
 	id := strings.ToLower(m.RGID)
-	endpoint := "https://coverartarchive.org/release-group/" + id + "/front"
-	return catalogRequest("coverartarchive", []string{id}, func(fetch Fetch) Result {
+	endpoint := caaFront + id + "/front"
+	return catalogRequest(caaSource, []string{id}, func(fetch Fetch) Result {
 		r, err := fetch(http.MethodHead, endpoint)
 		if err != nil {
 			return Result{State: Temporary}
@@ -56,4 +61,13 @@ func prepareCAA(m Meta, _ CatalogInputs) CatalogRequest {
 		}
 		return r.temporary()
 	})
+}
+
+func sharedCAAFront(key, raw string) bool {
+	path, ok := strings.CutPrefix(raw, caaFront)
+	if !ok {
+		return false
+	}
+	id, ok := strings.CutSuffix(path, "/front")
+	return ok && groupID.MatchString(id) && id == strings.ToLower(id) && key == catalogKey(caaSource, []string{id})
 }
