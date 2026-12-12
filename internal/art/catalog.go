@@ -16,10 +16,10 @@ import (
 type Outcome uint8
 
 const (
-	Miss Outcome = iota
+	Unavailable Outcome = iota
+	Miss
 	Hit
 	Temporary
-	Unavailable
 )
 
 type Result struct {
@@ -164,10 +164,18 @@ func httpsImage(raw string) bool {
 
 func publicImage(raw string) bool {
 	u, ok := cardurl.ParseWeb(raw)
-	if !ok || u.Scheme != "https" {
+	return ok && u.Scheme == "https" && catalogHostname(u.Hostname())
+}
+
+func catalogHostname(host string) bool {
+	host = strings.TrimSuffix(strings.ToLower(host), ".")
+	dot := strings.LastIndexByte(host, '.')
+	if dot <= 0 || net.ParseIP(host) != nil {
 		return false
 	}
-	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
-	return strings.Contains(host, ".") && !strings.HasSuffix(host, ".localhost") &&
-		!strings.HasSuffix(host, ".local") && net.ParseIP(host) == nil
+	switch host[dot+1:] {
+	case "localhost", "local", "internal":
+		return false
+	}
+	return !strings.HasSuffix(host, ".home.arpa") && strings.ContainsFunc(host[dot+1:], unicode.IsLetter)
 }
