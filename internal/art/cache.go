@@ -5,8 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"path"
 	"slices"
 	"strings"
+
+	"atrophy/navirpc/internal/cardurl"
 )
 
 const (
@@ -142,7 +145,26 @@ func (e CatalogEvidence) validShared() bool {
 	if _, err := hex.DecodeString(digest); err != nil {
 		return false
 	}
-	return e.State != Hit || sharedCAAFront(e.Key, e.URL)
+	return e.State != Hit || shareableCover(source, e.Key, e.URL)
+}
+
+func shareableCover(source, key, raw string) bool {
+	if source == caaSource {
+		return sharedCAAFront(key, raw)
+	}
+	u, ok := cardurl.ParseWeb(raw)
+	if !ok || u.Scheme != "https" || u.Port() != "" || strings.ContainsAny(raw, "?#%") || path.Clean(u.Path) != u.Path {
+		return false
+	}
+	switch source {
+	case "itunes":
+		asset, ok := strings.CutPrefix(u.Path, "/image/thumb/")
+		return strings.EqualFold(u.Hostname(), "is1-ssl.mzstatic.com") && ok && asset != ""
+	case "lastfm":
+		return strings.EqualFold(u.Hostname(), "lastfm.freetls.fastly.net") && lastFMImagePath.MatchString(u.Path)
+	default:
+		return false
+	}
 }
 
 func (e CatalogEvidence) activeFor(key string, nowMs int64, validImage func(string) bool) bool {
@@ -201,7 +223,7 @@ func evidence(key string, result Result, previous CatalogEvidence, nowMs int64) 
 // Record returns the whole bounded snapshot for the serial writer, or nil when there's no change
 func (c *CatalogCache) Record(o CatalogObservation, nowMs int64) ([]byte, error) {
 	var row CatalogEvidence
-	if o.share && (o.result.State != Hit || sharedCAAFront(o.key, o.result.URL)) {
+	if o.share && (o.result.State != Hit || shareableCover(o.source, o.key, o.result.URL)) {
 		row = o.Evidence(c.entry(o.key, nowMs), nowMs)
 	}
 	var cooldown int64

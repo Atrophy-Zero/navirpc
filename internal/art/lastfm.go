@@ -4,8 +4,11 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 )
+
+var lastFMImagePath = regexp.MustCompile(`^/i/u/(?:ar[0-9]+|[0-9]+x[0-9]+)/[0-9a-fA-F]{32}\.(?:jpg|png)$`)
 
 func init() {
 	registerCatalog("lastfm", prepareLastFM)

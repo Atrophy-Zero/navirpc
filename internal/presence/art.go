@@ -15,12 +15,11 @@ import (
 const (
 	artPrefix  = "v3:art:"
 	catalogKey = "v3:art-catalog"
-	caaRoute   = "coverartarchive"
 )
 
 type ArtPolicy struct {
 	Providers   []string
-	ShareCAA    bool
+	SharePublic bool
 	AllowNative bool
 }
 
@@ -54,7 +53,7 @@ func (r Runtime) artConfig() artConfig {
 	if len(c.Policy.Providers) == 0 {
 		return c
 	}
-	key := strconv.AppendBool(nil, c.Policy.ShareCAA)
+	key := strconv.AppendBool(nil, c.Policy.SharePublic)
 	for _, name := range c.Policy.Providers {
 		key = strconv.AppendQuote(key, name)
 	}
@@ -112,7 +111,7 @@ func (c artConfig) play(i Intent, epoch string, rev uint64, now int64) artPlay {
 }
 
 func (c artConfig) shares(name string) bool {
-	return name == caaRoute && c.Policy.ShareCAA && slices.Contains(c.Policy.Providers, name)
+	return name != art.NativeProvider && c.Policy.SharePublic && slices.Contains(c.Policy.Providers, name)
 }
 
 func (c artConfig) slots(p artPlay, m artMemo, catalog bool) []art.CatalogSlot {
@@ -289,7 +288,11 @@ func (r Runtime) resolveArt(epoch string, c artConfig, p artPlay, name string, s
 	}
 	o := slot.Request.Resolve(r.ArtFetch)
 	now := r.Now().UnixMilli()
-	share := slot.Share && r.artConfig().shares(name)
+	var share bool
+	if slot.Share {
+		live := r.artConfig().slot(name, p.meta, art.CatalogEvidence{}, r.ArtFetch != nil)
+		share = live.Share && live.Key() != "" && live.Key() == slot.Key()
+	}
 	ok, err := r.ready(epoch)
 	if err != nil || !ok {
 		return art.CatalogEvidence{}, false, err

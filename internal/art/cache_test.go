@@ -234,6 +234,10 @@ func TestCatalogCache_OnlyPublicObservationsHaveKeys(t *testing.T) {
 			PrepareCatalog("itunes", Meta{Artist: "Air", Album: "Blue"}, CatalogInputs{}),
 			iTunesCover("Blue", "https://cdn.test/share/img/opaque-bearer.png"),
 		},
+		{
+			PrepareCatalog("itunes", Meta{Artist: "Air", Album: "Blue"}, CatalogInputs{}),
+			iTunesCover("Blue", "https://is1-ssl.mzstatic.com/image/thumb/fake.jpg?signature=fixture"),
+		},
 		{req, Reply{Status: 200, Body: []byte(`{"album":{"name":"synthetic album","artist":"synthetic search artist","image":[{"#text":"https://cdn.test/cover.jpg"}]}}`)}},
 	} {
 		o := tt.request.Resolve(func(string, string) (Reply, error) { return tt.reply, nil })
@@ -243,6 +247,47 @@ func TestCatalogCache_OnlyPublicObservationsHaveKeys(t *testing.T) {
 		if b, err := c.Record(o.WithSharing(true), 3_000); err != nil || b != nil {
 			t.Fatalf("unqualified cover persisted with sharing on: %d bytes, %v", len(b), err)
 		}
+	}
+}
+
+func TestCatalogCache_PublicCoversRoundTrip(t *testing.T) {
+	for _, tt := range []struct {
+		provider, image string
+		reply           Reply
+	}{
+		{
+			"itunes", "https://is1-ssl.mzstatic.com/image/thumb/fixture/100x100bb.jpg",
+			iTunesCover("Blue", "https://is1-ssl.mzstatic.com/image/thumb/fixture/100x100bb.jpg"),
+		},
+		{
+			"lastfm", "https://lastfm.freetls.fastly.net/i/u/ar0/818148bf682d429dc21b59a73ef6f68e.png",
+			Reply{Status: 200, Body: []byte(`{"album":{"name":"Blue","artist":"Air","image":[{"#text":"https://lastfm.freetls.fastly.net/i/u/ar0/818148bf682d429dc21b59a73ef6f68e.png"}]}}`)},
+		},
+	} {
+		t.Run(tt.provider, func(t *testing.T) {
+			req := PrepareCatalog(tt.provider, Meta{Artist: "Air", Album: "Blue"}, CatalogInputs{LastFMKey: "fixture"})
+			var cache CatalogCache
+			raw := recordCatalog(t, &cache, req, 2_000, tt.reply)
+			restored, err := DecodeCatalogCache(raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			retry := req.Resolve(func(string, string) (Reply, error) {
+				return Reply{Status: 503}, nil
+			}).Evidence(CatalogEvidence{}, 1_000)
+			slot := CatalogSlot{Request: req, Current: retry, Share: true}
+			if got := restored.Plan([]CatalogSlot{slot}, 3_000, cacheFallback); got.Image != tt.image || got.LookupIndex != -1 {
+				t.Fatalf("public hit lost to local retry: %+v", got)
+			}
+			slot.Share = false
+			if got := restored.Plan([]CatalogSlot{slot}, 3_000, cacheFallback); got.Image != cacheFallback || got.LookupIndex != -1 {
+				t.Fatalf("disabled sharing used a public row: %+v", got)
+			}
+			forged := bytes.ReplaceAll(raw, []byte(tt.image), []byte(tt.image+"?signature=fixture"))
+			if _, err := DecodeCatalogCache(forged); err == nil {
+				t.Fatal("stored signed cover passed shared admission")
+			}
+		})
 	}
 }
 

@@ -78,7 +78,7 @@ func readArtPolicy() (presence.ArtPolicy, error) {
 			return presence.ArtPolicy{}, errors.New("unsupported artwork provider")
 		}
 	}
-	return presence.ArtPolicy{Providers: names, ShareCAA: true}, nil
+	return presence.ArtPolicy{Providers: names, SharePublic: true}, nil
 }
 
 func configuredBindings() auth.Bindings {

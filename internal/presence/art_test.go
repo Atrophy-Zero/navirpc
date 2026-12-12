@@ -13,6 +13,7 @@ import (
 )
 
 const (
+	caaRoute  = "coverartarchive"
 	testGroup = "48140466-cff6-3222-bd55-63c27e43190d"
 	testFront = "https://coverartarchive.org/release-group/" + testGroup + "/front"
 	testLogo  = "https://images.test/navidrome.png"
@@ -24,7 +25,11 @@ func frontReply(_, _ string) (art.Reply, error) {
 }
 
 func searchReply() art.Reply {
-	return art.Reply{Status: 200, Body: []byte(`{"results":[{"artistName":"Album Artist","collectionName":"Album","artworkUrl100":"` + testCover + `"}]}`)}
+	return searchCover(testCover)
+}
+
+func searchCover(image string) art.Reply {
+	return art.Reply{Status: 200, Body: []byte(`{"results":[{"artistName":"Album Artist","collectionName":"Album","artworkUrl100":"` + image + `"}]}`)}
 }
 
 func releaseReport(state, title string) Report {
@@ -68,7 +73,7 @@ func (h *cutoverRig) artwork(handle, title, image string) Activity {
 
 func TestCutover_ArtAdoptionAndMissedWake(t *testing.T) {
 	h := newCutover(t)
-	h.art = ArtSettings{Policy: ArtPolicy{Providers: []string{caaRoute}, ShareCAA: true}, Fallback: testLogo}
+	h.art = ArtSettings{Policy: ArtPolicy{Providers: []string{caaRoute}, SharePublic: true}, Fallback: testLogo}
 	calls := 0
 	h.ArtFetch = func(method, url string) (art.Reply, error) {
 		calls++
@@ -118,7 +123,7 @@ func TestCutover_ListenersShareOneLookup(t *testing.T) {
 	h.ReadBindings = func() (auth.Bindings, error) {
 		return auth.ParseBindings(`[{"username":"u","token":"seed"},{"username":"v","token":"other"}]`, "app"), nil
 	}
-	h.art = ArtSettings{Policy: ArtPolicy{Providers: []string{caaRoute}, ShareCAA: true}, Fallback: testLogo}
+	h.art = ArtSettings{Policy: ArtPolicy{Providers: []string{caaRoute}, SharePublic: true}, Fallback: testLogo}
 	calls := 0
 	h.ArtFetch = func(method, url string) (art.Reply, error) {
 		calls++
@@ -145,6 +150,50 @@ func TestCutover_ListenersShareOneLookup(t *testing.T) {
 	}
 }
 
+func TestCutover_ListenersShareITunesByStorefront(t *testing.T) {
+	const (
+		usImage = "https://is1-ssl.mzstatic.com/image/thumb/us/100x100bb.jpg"
+		gbImage = "https://is1-ssl.mzstatic.com/image/thumb/gb/100x100bb.jpg"
+	)
+	h := newCutover(t)
+	h.ReadBindings = func() (auth.Bindings, error) {
+		return auth.ParseBindings(`[{"username":"u","token":"seed"},{"username":"v","token":"other"}]`, "app"), nil
+	}
+	h.art = ArtSettings{Policy: ArtPolicy{Providers: []string{"itunes", caaRoute}, SharePublic: true}, Fallback: testLogo}
+	var requests []string
+	h.ArtFetch = func(method, url string) (art.Reply, error) {
+		if method != "GET" || !strings.HasPrefix(url, "https://itunes.apple.com/search?") {
+			t.Fatal("a lower cover triggered a request")
+		}
+		if strings.Contains(url, "country=GB&") {
+			requests = append(requests, "GB")
+			return searchCover(gbImage), nil
+		}
+		requests = append(requests, "default")
+		return searchCover(usImage), nil
+	}
+	h.must(h.Start())
+	h.drain()
+	h.advance(1)
+	var cache art.CatalogCache
+	request := art.PrepareCatalog(caaRoute, art.Meta{RGID: testGroup}, art.CatalogInputs{})
+	saved, err := cache.Record(request.Resolve(frontReply).WithSharing(true), h.now.UnixMilli())
+	h.must(err)
+	h.must(h.store.Set(catalogKey, saved))
+	h.release("u", "playing", "one")
+	h.release("v", "playing", "two")
+	h.drain()
+	h.artwork("card-1", "one", usImage)
+	h.artwork("card-2", "two", usImage)
+	h.art.Catalog.ITunesStorefront = "GB"
+	h.tick()
+	h.artwork("card-1", "one", gbImage)
+	h.artwork("card-2", "two", gbImage)
+	if !slices.Equal(requests, []string{"default", "GB"}) {
+		t.Fatalf("storefront requests: %v", requests)
+	}
+}
+
 func TestCutover_ArtFallsBackWithoutReadablePermittedCache(t *testing.T) {
 	var shared art.CatalogCache
 	req := art.PrepareCatalog(caaRoute, art.Meta{RGID: testGroup}, art.CatalogInputs{})
@@ -168,7 +217,7 @@ func TestCutover_ArtFallsBackWithoutReadablePermittedCache(t *testing.T) {
 				return auth.ParseBindings(`[{"username":"u","token":"seed","config":"{\"small_image\":\"https://images.test/icon.png\"}"}]`, "app"), nil
 			}
 			names, _ := art.ParseProviders(tc.raw, true, nil)
-			h.art = ArtSettings{Policy: ArtPolicy{Providers: names, ShareCAA: true}, Fallback: testLogo}
+			h.art = ArtSettings{Policy: ArtPolicy{Providers: names, SharePublic: true}, Fallback: testLogo}
 			h.ArtFetch = func(string, string) (art.Reply, error) {
 				t.Fatal("lookup without a readable and permitted cache")
 				return art.Reply{}, nil
@@ -198,7 +247,7 @@ func TestCutover_ArtFallsBackWithoutReadablePermittedCache(t *testing.T) {
 
 func TestCutover_ArtPolicyChangesAtReservation(t *testing.T) {
 	h := newCutover(t)
-	h.art = ArtSettings{Policy: ArtPolicy{Providers: []string{caaRoute}, ShareCAA: true}, Fallback: testLogo}
+	h.art = ArtSettings{Policy: ArtPolicy{Providers: []string{caaRoute}, SharePublic: true}, Fallback: testLogo}
 	h.ArtFetch = frontReply
 	h.must(h.Start())
 	h.drain()
@@ -253,7 +302,7 @@ func TestCutover_ChangedRequestDropsLateCover(t *testing.T) {
 	for _, change := range []string{"album artist", "storefront"} {
 		t.Run(change, func(t *testing.T) {
 			h := newCutover(t)
-			h.art = ArtSettings{Policy: ArtPolicy{Providers: []string{"itunes"}}, Fallback: testLogo}
+			h.art = ArtSettings{Policy: ArtPolicy{Providers: []string{"itunes"}, SharePublic: true}, Fallback: testLogo}
 			h.ArtFetch = func(string, string) (art.Reply, error) {
 				r := releaseReport("playing", "one")
 				if change == "storefront" {
@@ -262,7 +311,7 @@ func TestCutover_ChangedRequestDropsLateCover(t *testing.T) {
 					r.Track.AlbumArtist = "Other album artist"
 				}
 				h.must(h.PlaybackReport("u", h.now.Unix(), r))
-				return searchReply(), nil
+				return searchCover("https://is1-ssl.mzstatic.com/image/thumb/stale/100x100bb.jpg"), nil
 			}
 			h.must(h.Start())
 			h.drain()
@@ -272,6 +321,9 @@ func TestCutover_ChangedRequestDropsLateCover(t *testing.T) {
 			h.must(h.step())
 			if i := h.intentRecord(); i.Seq != 2 || i.PlaySeq != 1 || h.store.rows[artPrefix+"u"] != nil || h.store.rows["v2:w:a:u"] != nil {
 				t.Fatal("late result crossed a request change")
+			}
+			if change == "storefront" && h.store.rows[catalogKey] != nil {
+				t.Fatal("old storefront wrote a shared cover")
 			}
 			h.artwork("card-1", "one", testLogo)
 		})
@@ -320,9 +372,9 @@ func TestCutover_ResumeIgnoresMemoFromInterruptedSave(t *testing.T) {
 
 func TestCutover_SharingRevokedDuringLookup(t *testing.T) {
 	h := newCutover(t)
-	h.art = ArtSettings{Policy: ArtPolicy{Providers: []string{caaRoute}, ShareCAA: true}, Fallback: testLogo}
+	h.art = ArtSettings{Policy: ArtPolicy{Providers: []string{caaRoute}, SharePublic: true}, Fallback: testLogo}
 	h.ArtFetch = func(method, url string) (art.Reply, error) {
-		h.art.Policy.ShareCAA = false
+		h.art.Policy.SharePublic = false
 		return frontReply(method, url)
 	}
 	h.must(h.Start())
@@ -360,7 +412,7 @@ func TestCutover_RebindIgnoresSavedCover(t *testing.T) {
 
 func TestCutover_RetryKeepsLowerCoverUntilUpgrade(t *testing.T) {
 	h := newCutover(t)
-	h.art = ArtSettings{Policy: ArtPolicy{Providers: []string{caaRoute, "itunes"}, ShareCAA: true}, Fallback: testLogo}
+	h.art = ArtSettings{Policy: ArtPolicy{Providers: []string{caaRoute, "itunes"}, SharePublic: true}, Fallback: testLogo}
 	front, search := 0, 0
 	h.ArtFetch = func(method, url string) (art.Reply, error) {
 		switch {
@@ -425,7 +477,7 @@ func TestCutover_BlockedArtDoesNotHoldEitherClear(t *testing.T) {
 		h.ReadBindings = func() (auth.Bindings, error) {
 			return auth.ParseBindings(`[{"username":"u","token":"seed"},{"username":"v","token":"other"}]`, "app"), nil
 		}
-		h.art = ArtSettings{Policy: ArtPolicy{Providers: []string{caaRoute}, ShareCAA: true}, Fallback: testLogo}
+		h.art = ArtSettings{Policy: ArtPolicy{Providers: []string{caaRoute}, SharePublic: true}, Fallback: testLogo}
 		started, release := make(chan struct{}), make(chan struct{})
 		h.ArtFetch = func(method, url string) (art.Reply, error) {
 			close(started)
@@ -528,7 +580,7 @@ func TestCutover_LateDisplayCoverLosesAuthority(t *testing.T) {
 
 func TestCutover_NativeArtStaysBehindPermission(t *testing.T) {
 	h := newCutover(t)
-	h.art = ArtSettings{Policy: ArtPolicy{Providers: []string{art.NativeProvider}}, Fallback: testLogo, NativeRevision: "fixture-grant"}
+	h.art = ArtSettings{Policy: ArtPolicy{Providers: []string{art.NativeProvider}, SharePublic: true}, Fallback: testLogo, NativeRevision: "fixture-grant"}
 	signs := 0
 	const signed = "https://images.test/cover?sig=fixture"
 	h.art.SignNative = func(id string) (art.NativeReference, error) {
