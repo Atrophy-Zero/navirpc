@@ -8,26 +8,18 @@ import (
 )
 
 func init() {
-	registerCatalog("lastfm", func(in CatalogInputs) catalogProvider { return LastFM{APIKey: in.LastFMKey} })
+	registerCatalog("lastfm", prepareLastFM)
 }
 
-type LastFM struct {
-	APIKey string
-}
-
-func (p LastFM) Resolve(m Meta, fetch Fetch) Result {
-	return p.request(m).Resolve(fetch).Result()
-}
-
-func (p LastFM) request(m Meta) CatalogRequest {
-	if strings.TrimSpace(p.APIKey) == "" {
+func prepareLastFM(m Meta, in CatalogInputs) CatalogRequest {
+	if strings.TrimSpace(in.LastFMKey) == "" {
 		return CatalogRequest{unavailable: true}
 	}
 	artist, album, ok := albumQuery(m)
 	if !ok {
 		return CatalogRequest{}
 	}
-	q := url.Values{"method": {"album.getInfo"}, "format": {"json"}, "artist": {artist}, "album": {album}, "api_key": {p.APIKey}}
+	q := url.Values{"method": {"album.getInfo"}, "format": {"json"}, "artist": {artist}, "album": {album}, "api_key": {in.LastFMKey}}
 	return catalogRequest("lastfm", []string{artist, album, q.Get("method"), q.Get("format")}, func(fetch Fetch) Result {
 		r, err := fetch(http.MethodGet, "https://ws.audioscrobbler.com/2.0/?"+q.Encode())
 		if err != nil {
@@ -55,11 +47,14 @@ func (p LastFM) request(m Meta) CatalogRequest {
 		if albumScore(artist, album, page.Album.Artist, page.Album.Name) == 0 {
 			return Result{State: Miss}
 		}
+		if page.Album.Images == nil {
+			return r.temporary()
+		}
 		sizes := map[string]int{"small": 1, "medium": 2, "large": 3, "extralarge": 4, "mega": 5}
 		best, result := -1, Result{State: Miss}
 		for _, img := range page.Album.Images {
 			const placeholder = "2a96cbd8b46e442fc41c2b86b821562f"
-			if score := sizes[img.Size]; score > best && publicImage(img.URL) && !strings.Contains(strings.ToLower(img.URL), placeholder) {
+			if score := sizes[img.Size]; score > best && catalogImage(img.URL) && !strings.Contains(strings.ToLower(img.URL), placeholder) {
 				best, result = score, Result{State: Hit, URL: img.URL}
 			}
 		}

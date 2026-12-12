@@ -21,7 +21,7 @@ type Native struct {
 	Sign    func(trackID string) (NativeReference, error)
 }
 
-func (p Native) Resolve(m Meta, _ Fetch) Result {
+func (p Native) Resolve(m Meta) Result {
 	if !p.Allowed || p.Sign == nil || m.TrackID == "" {
 		return Result{State: Unavailable}
 	}

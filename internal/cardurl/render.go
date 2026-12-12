@@ -2,6 +2,7 @@ package cardurl
 
 import (
 	"net/url"
+	"strconv"
 	"strings"
 	"unicode"
 )
@@ -98,6 +99,14 @@ func ParseReference(raw string) (*url.URL, bool) {
 	u, err := url.Parse(raw)
 	if err != nil || u.User != nil {
 		return nil, false
+	}
+	if strings.HasSuffix(u.Host, ":") {
+		return nil, false
+	}
+	if port := u.Port(); port != "" {
+		if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 {
+			return nil, false
+		}
 	}
 	if _, err := url.QueryUnescape(u.RawQuery); err != nil {
 		return nil, false

@@ -11,7 +11,7 @@ import (
 
 func init() {
 	register("coverartarchive", func(map[string]string) (legacyProvider, error) { return legacyCAA{}, nil })
-	registerCatalog("coverartarchive", func(CatalogInputs) catalogProvider { return CAA{} })
+	registerCatalog("coverartarchive", prepareCAA)
 }
 
 // the default provider when art is on, Cover Art Archive by release-group mbid.
@@ -24,15 +24,9 @@ func (legacyCAA) Resolve(m Meta, _ Getter) (string, bool) {
 	return "https://coverartarchive.org/release-group/" + m.RGID + "/front", true
 }
 
-type CAA struct{}
-
 var groupID = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 
-func (p CAA) Resolve(m Meta, fetch Fetch) Result {
-	return p.request(m).Resolve(fetch).Result()
-}
-
-func (CAA) request(m Meta) CatalogRequest {
+func prepareCAA(m Meta, _ CatalogInputs) CatalogRequest {
 	if !groupID.MatchString(m.RGID) {
 		return CatalogRequest{}
 	}

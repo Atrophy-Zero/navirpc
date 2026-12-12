@@ -39,22 +39,15 @@ type Reply struct {
 // and At is the receipt time for HTTP-date retry hints
 type Fetch func(method, endpoint string) (Reply, error)
 
-type Provider interface {
-	Resolve(Meta, Fetch) Result
-}
-
 type CatalogInputs struct {
 	LastFMKey string
 }
 
-type catalogProvider interface {
-	Provider
-	request(Meta) CatalogRequest
-}
+type catalogFactory func(Meta, CatalogInputs) CatalogRequest
 
-var catalogs = map[string]func(CatalogInputs) catalogProvider{}
+var catalogs = map[string]catalogFactory{}
 
-func registerCatalog(name string, factory func(CatalogInputs) catalogProvider) {
+func registerCatalog(name string, factory catalogFactory) {
 	catalogs[name] = factory
 }
 
@@ -75,7 +68,7 @@ func (o CatalogObservation) Result() Result { return o.result }
 
 func PrepareCatalog(name string, m Meta, inputs CatalogInputs) CatalogRequest {
 	if factory := catalogs[name]; factory != nil {
-		return factory(inputs).request(m)
+		return factory(m, inputs)
 	}
 	return CatalogRequest{unavailable: true}
 }
@@ -162,7 +155,7 @@ func httpsImage(raw string) bool {
 	return ok && u.Scheme == "https"
 }
 
-func publicImage(raw string) bool {
+func catalogImage(raw string) bool {
 	u, ok := cardurl.ParseWeb(raw)
 	return ok && u.Scheme == "https" && catalogHostname(u.Hostname())
 }

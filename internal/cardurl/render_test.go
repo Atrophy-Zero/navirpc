@@ -11,9 +11,23 @@ func TestRender_ValuesStayInTheirComponents(t *testing.T) {
 }
 
 func TestRender_PreservesStaticReferenceBytes(t *testing.T) {
-	const ref = "HTTPS://music.test/A%2fb?q=one%20two&signature=a%2B9%3d#cover"
+	const ref = "HTTPS://music.test:00443/A%2fb?q=one%20two&signature=a%2B9%3d#cover"
 	if got, ok := RenderHTTPS(ref, nil); !ok || got != ref {
 		t.Fatalf("changed static reference: %q", got)
+	}
+}
+
+func TestParseWeb_RejectsUnusablePorts(t *testing.T) {
+	for _, raw := range []string{
+		"https://music.test:65536/cover", "https://music.test:0/cover", "https://music.test:/cover",
+		"https://[2001:db8::1]:notaport/cover",
+	} {
+		if _, ok := ParseWeb(raw); ok {
+			t.Errorf("accepted %q", raw)
+		}
+	}
+	if _, ok := ParseWeb("https://[2001:db8::1]:65535/cover"); !ok {
+		t.Fatal("valid port rejected")
 	}
 }
 

@@ -13,8 +13,9 @@ const cacheFallback = "fallback"
 
 func TestCatalogCache_WaitingFrontDoesNotHideLowerCover(t *testing.T) {
 	m := Meta{RGID: frontGroup, Artist: "Air", Album: "Blue"}
-	front, lower := (CAA{}).request(m), (iTunes{}).request(m)
-	other := CAA{}.request(Meta{RGID: "00000000-0000-4000-8000-000000000001"})
+	front := PrepareCatalog("coverartarchive", m, CatalogInputs{})
+	lower := PrepareCatalog("itunes", m, CatalogInputs{})
+	other := PrepareCatalog("coverartarchive", Meta{RGID: "00000000-0000-4000-8000-000000000001"}, CatalogInputs{})
 	var c CatalogCache
 	recordCatalog(t, &c, lower, 1_000, iTunesCover("Blue", "https://cdn.test/blue.jpg"))
 	recordCatalog(t, &c, front, 1_000, Reply{Status: 429, Headers: map[string]string{"retry-after": "45"}})
@@ -41,14 +42,14 @@ func TestCatalogCache_WaitingFrontDoesNotHideLowerCover(t *testing.T) {
 
 func TestCatalogCache_SharesOnlyPermittedIdentity(t *testing.T) {
 	var c CatalogCache
-	req := CAA{}.request(Meta{RGID: frontGroup, TrackID: "one", Artist: "not part of this request"})
+	req := PrepareCatalog("coverartarchive", Meta{RGID: frontGroup, TrackID: "one", Artist: "not part of this request"}, CatalogInputs{})
 	b := recordCatalog(t, &c, req, 1_000, Reply{Status: 200, Headers: map[string]string{"content-type": "image/jpeg"}})
 	c, err := DecodeCatalogCache(b)
 	if err != nil {
 		t.Fatal(err)
 	}
 	m := Meta{RGID: strings.ToUpper(frontGroup), TrackID: "two", Artist: "someone else"}
-	ordered := []CatalogRequest{(iTunes{}).request(m), (CAA{}).request(m)}
+	ordered := []CatalogRequest{PrepareCatalog("itunes", m, CatalogInputs{}), PrepareCatalog("coverartarchive", m, CatalogInputs{})}
 	if got := c.Plan(ordered, 2_000, cacheFallback); got.Image != frontURL || got.LookupIndex != -1 {
 		t.Fatalf("same request missed: %+v", got)
 	}
@@ -69,7 +70,7 @@ func TestCatalogCache_SharesOnlyPermittedIdentity(t *testing.T) {
 
 func TestCatalogCache_ConfirmedMissAndRetryDeadlines(t *testing.T) {
 	var c CatalogCache
-	req := CAA{}.request(Meta{RGID: frontGroup})
+	req := PrepareCatalog("coverartarchive", Meta{RGID: frontGroup}, CatalogInputs{})
 	recordCatalog(t, &c, req, 1_000, Reply{Status: 404})
 	requests := []CatalogRequest{req}
 	if got := c.Plan(requests, 600_999, cacheFallback); got.LookupIndex != -1 || got.RecheckMs != 601_000 {
@@ -114,7 +115,7 @@ func TestCatalogCache_OnlyPublicObservationsHaveKeys(t *testing.T) {
 			t.Fatal("cache exposed lookup inputs")
 		}
 	}
-	signed := (iTunes{}).request(Meta{Artist: "Air", Album: "Blue"}).Resolve(func(string, string) (Reply, error) {
+	signed := PrepareCatalog("itunes", Meta{Artist: "Air", Album: "Blue"}, CatalogInputs{}).Resolve(func(string, string) (Reply, error) {
 		return iTunesCover("Blue", "https://cdn.test/cover.jpg?sig=synthetic"), nil
 	})
 	if signed.Result().State != Hit {
@@ -129,7 +130,7 @@ func TestCatalogCache_EvictsOldestWriteWithoutRefreshingReads(t *testing.T) {
 	var c CatalogCache
 	var first, second CatalogRequest
 	for i := range 129 {
-		req := CAA{}.request(Meta{RGID: fmt.Sprintf("%08x-cff6-3222-bd55-63c27e43190d", i)})
+		req := PrepareCatalog("coverartarchive", Meta{RGID: fmt.Sprintf("%08x-cff6-3222-bd55-63c27e43190d", i)}, CatalogInputs{})
 		switch i {
 		case 0:
 			first = req
@@ -149,8 +150,8 @@ func TestCatalogCache_EvictsOldestWriteWithoutRefreshingReads(t *testing.T) {
 
 func TestCatalogCache_CapsSerializedBytes(t *testing.T) {
 	var c CatalogCache
-	first := iTunes{}.request(Meta{Artist: "Air", Album: "One"})
-	second := iTunes{}.request(Meta{Artist: "Air", Album: "Two"})
+	first := PrepareCatalog("itunes", Meta{Artist: "Air", Album: "One"}, CatalogInputs{})
+	second := PrepareCatalog("itunes", Meta{Artist: "Air", Album: "Two"}, CatalogInputs{})
 	cover := "https://cdn.test/" + strings.Repeat("&", 25_000)
 	recordCatalog(t, &c, first, 1_000, iTunesCover("One", cover))
 	b := recordCatalog(t, &c, second, 1_001, iTunesCover("Two", cover))
@@ -174,7 +175,7 @@ func TestCatalogCache_CapsSerializedBytes(t *testing.T) {
 
 func TestDecodeCatalogCache_DoesNotTurnBadDataIntoMisses(t *testing.T) {
 	var c CatalogCache
-	req := CAA{}.request(Meta{RGID: frontGroup})
+	req := PrepareCatalog("coverartarchive", Meta{RGID: frontGroup}, CatalogInputs{})
 	b := recordCatalog(t, &c, req, 1_000, Reply{Status: 404})
 	b = bytes.Replace(b, []byte(`,"state":1`), nil, 1)
 	if _, err := DecodeCatalogCache(b); err == nil || err.Error() != "invalid artwork catalog cache" {

@@ -9,7 +9,7 @@ import (
 
 func init() {
 	register("itunes", func(map[string]string) (legacyProvider, error) { return legacyITunes{}, nil })
-	registerCatalog("itunes", func(CatalogInputs) catalogProvider { return iTunes{} })
+	registerCatalog("itunes", prepareITunes)
 }
 
 // looks album art up by artist and album name via the iTunes Search API, no api key.
@@ -55,13 +55,7 @@ func nameOverlap(a, b string) bool {
 	return na != "" && nb != "" && (strings.Contains(na, nb) || strings.Contains(nb, na))
 }
 
-type iTunes struct{}
-
-func (p iTunes) Resolve(m Meta, fetch Fetch) Result {
-	return p.request(m).Resolve(fetch).Result()
-}
-
-func (iTunes) request(m Meta) CatalogRequest {
+func prepareITunes(m Meta, _ CatalogInputs) CatalogRequest {
 	artist, album, ok := albumQuery(m)
 	if !ok {
 		return CatalogRequest{}
@@ -76,25 +70,30 @@ func (iTunes) request(m Meta) CatalogRequest {
 			return r.temporary()
 		}
 		var page struct {
-			Results *[]*struct {
-				Artist string `json:"artistName"`
-				Album  string `json:"collectionName"`
-				URL    string `json:"artworkUrl100"`
-			} `json:"results"`
+			Results *[]json.RawMessage `json:"results"`
 		}
 		if json.Unmarshal(r.Body, &page) != nil || page.Results == nil {
 			return r.temporary()
 		}
-		best := 0
+		best, incomplete := 0, false
 		result := Result{State: Miss}
-		for _, row := range *page.Results {
-			if row == nil {
-				return r.temporary()
+		for _, raw := range *page.Results {
+			var row struct {
+				Artist string `json:"artistName"`
+				Album  string `json:"collectionName"`
+				URL    string `json:"artworkUrl100"`
+			}
+			if json.Unmarshal(raw, &row) != nil || words(row.Artist) == "" || words(row.Album) == "" || strings.TrimSpace(row.URL) == "" {
+				incomplete = true
+				continue
 			}
 			score := albumScore(artist, album, row.Artist, row.Album)
-			if score > best && publicImage(row.URL) {
+			if score > best && catalogImage(row.URL) {
 				best, result = score, Result{State: Hit, URL: row.URL}
 			}
+		}
+		if result.State == Miss && incomplete {
+			return r.temporary()
 		}
 		return result
 	})
