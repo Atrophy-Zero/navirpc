@@ -60,18 +60,22 @@ func (c CatalogCache) Plan(slots []CatalogSlot, nowMs int64, fallback string) Ca
 		if req.key == "" {
 			continue
 		}
-		var e CatalogEvidence
+		var e, shared CatalogEvidence
 		if slot.Current.activeFor(req.key, nowMs) {
 			e = slot.Current
-		} else if slot.Share {
-			e = c.entry(req.key, nowMs)
+		}
+		if e.State != Hit && slot.Share {
+			shared = c.entry(req.key, nowMs)
+			if shared.State == Hit {
+				e = shared
+			}
 		}
 		if e.State == Hit {
 			p.Image, p.ImageIndex = e.URL, i
 			p.recheck(e.ExpiresMs)
 			break
 		}
-		if due := max(e.DueMs, c.data.Cooldowns[req.source]); due > nowMs {
+		if due := max(e.DueMs, shared.DueMs, c.data.Cooldowns[req.source]); due > nowMs {
 			p.recheck(due)
 		} else if p.LookupIndex == -1 {
 			p.LookupIndex = i

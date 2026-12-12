@@ -31,12 +31,9 @@ func prepareLastFM(m Meta, in CatalogInputs) CatalogRequest {
 		var page struct {
 			Error json.RawMessage `json:"error"`
 			Album *struct {
-				Artist string `json:"artist"`
-				Name   string `json:"name"`
-				Images []struct {
-					URL  string `json:"#text"`
-					Size string `json:"size"`
-				} `json:"image"`
+				Artist string            `json:"artist"`
+				Name   string            `json:"name"`
+				Images []json.RawMessage `json:"image"`
 			} `json:"album"`
 		}
 		// last.fm will happily send an API error with HTTP 200, even code 6 tells us fuck all about the cover
@@ -51,12 +48,24 @@ func prepareLastFM(m Meta, in CatalogInputs) CatalogRequest {
 			return r.temporary()
 		}
 		sizes := map[string]int{"small": 1, "medium": 2, "large": 3, "extralarge": 4, "mega": 5}
-		best, result := -1, Result{State: Miss}
-		for _, img := range page.Album.Images {
-			const placeholder = "2a96cbd8b46e442fc41c2b86b821562f"
-			if score := sizes[img.Size]; score > best && catalogImage(img.URL) && !strings.Contains(strings.ToLower(img.URL), placeholder) {
-				best, result = score, Result{State: Hit, URL: img.URL}
+		best, result, incomplete := -1, Result{State: Miss}, false
+		for _, raw := range page.Album.Images {
+			var img struct {
+				URL  *string `json:"#text"`
+				Size string  `json:"size"`
 			}
+			if json.Unmarshal(raw, &img) != nil || img.URL == nil {
+				incomplete = true
+				continue
+			}
+			const placeholder = "2a96cbd8b46e442fc41c2b86b821562f"
+			score, image := sizes[img.Size], *img.URL
+			if score > best && catalogImage(image) && !strings.Contains(strings.ToLower(image), placeholder) {
+				best, result = score, Result{State: Hit, URL: image}
+			}
+		}
+		if result.State == Miss && incomplete {
+			return r.temporary()
 		}
 		return result
 	})

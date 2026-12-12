@@ -102,6 +102,46 @@ func TestCatalogCache_DisabledSharingLeavesCurrentEvidenceUsable(t *testing.T) {
 	}
 }
 
+func TestCatalogCache_HitPrecedence(t *testing.T) {
+	req := PrepareCatalog("coverartarchive", Meta{RGID: frontGroup}, CatalogInputs{})
+	var c CatalogCache
+	hit := Reply{Status: 200, Headers: map[string]string{"content-type": "image/png"}}
+	recordCatalog(t, &c, req, 2_000, hit)
+	for _, status := range []int{404, 503} {
+		o := req.Resolve(func(string, string) (Reply, error) { return Reply{Status: status}, nil })
+		slots := []CatalogSlot{{Request: req, Current: o.Evidence(CatalogEvidence{}, 1_000), Share: true}}
+		if got := c.Plan(slots, 3_000, cacheFallback); got.Image != frontURL || got.LookupIndex != -1 || got.RecheckMs != 86_402_000 {
+			t.Fatalf("local %d hid shared hit: %+v", status, got)
+		}
+		slots[0].Share = false
+		if got := c.Plan(slots, 3_000, cacheFallback); got.Image != cacheFallback || got.LookupIndex != -1 {
+			t.Fatalf("sharing off with local %d: %+v", status, got)
+		}
+	}
+	o := req.Resolve(func(string, string) (Reply, error) { return hit, nil })
+	slots := []CatalogSlot{{Request: req, Current: o.Evidence(CatalogEvidence{}, 1_000), Share: true}}
+	if got := c.Plan(slots, 3_000, cacheFallback); got.Image != frontURL || got.RecheckMs != 86_401_000 {
+		t.Fatalf("shared hit replaced a usable local hit: %+v", got)
+	}
+}
+
+func TestCatalogCache_BothNonhitsHoldTheLaterDeadline(t *testing.T) {
+	req := PrepareCatalog("coverartarchive", Meta{RGID: frontGroup}, CatalogInputs{})
+	reply := Reply{Status: 503}
+	o := req.Resolve(func(string, string) (Reply, error) { return reply, nil })
+	for _, times := range [][2]int64{{1_000, 2_000}, {2_000, 1_000}} {
+		var c CatalogCache
+		recordCatalog(t, &c, req, times[0], reply)
+		slots := []CatalogSlot{{Request: req, Current: o.Evidence(CatalogEvidence{}, times[1]), Share: true}}
+		if got := c.Plan(slots, 16_999, cacheFallback); got.LookupIndex != -1 || got.RecheckMs != 17_000 {
+			t.Fatalf("lost retry deadline: %+v", got)
+		}
+		if got := c.Plan(slots, 17_000, cacheFallback); got.LookupIndex != 0 {
+			t.Fatalf("retry remained blocked: %+v", got)
+		}
+	}
+}
+
 func TestCatalogCache_ConfirmedMissAndRetryDeadlines(t *testing.T) {
 	var c CatalogCache
 	req := PrepareCatalog("coverartarchive", Meta{RGID: frontGroup}, CatalogInputs{})

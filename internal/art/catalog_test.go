@@ -108,8 +108,9 @@ func TestLastFM_ReturnsMatchingCover(t *testing.T) {
 		if method != "GET" || endpoint != "https://ws.audioscrobbler.com/2.0/?album=Blue&api_key=synthetic&artist=Air&format=json&method=album.getInfo" {
 			t.Fatal("unexpected last.fm request")
 		}
-		return Reply{Status: 200, Body: []byte(`{"album":{"artist":"AIR","name":"Blue (Remastered)","image":[
+		return Reply{Status: 200, Body: []byte(`{"album":{"artist":"AIR","name":"Blue (Remastered)","image":[null,
 			{"#text":"https://cdn.test/cover.jpg","size":"large"},
+			{"#text":1},
 			{"#text":"https://cdn.test/2a96cbd8b46e442fc41c2b86b821562f.png","size":"mega"}]}}`)}, nil
 	}
 	got := PrepareCatalog("lastfm", Meta{AlbumArtist: "Air", Artist: "Guest", Album: "Blue"}, CatalogInputs{LastFMKey: "synthetic"}).
@@ -128,8 +129,12 @@ func TestLastFM_OnlyAlbumEvidenceCanMiss(t *testing.T) {
 	}{
 		{"no cover", 200, `{"album":{"artist":"Air","name":"Blue","image":[{"#text":""}]}}`, Result{State: Miss}},
 		{"empty array", 200, `{"album":{"artist":"Air","name":"Blue","image":[]}}`, Result{State: Miss}},
+		{"placeholder only", 200, `{"album":{"artist":"Air","name":"Blue","image":[{"#text":"https://cdn.test/2a96cbd8b46e442fc41c2b86b821562f.png"}]}}`, Result{State: Miss}},
 		{"missing array", 200, `{"album":{"artist":"Air","name":"Blue"}}`, Result{State: Temporary}},
 		{"null array", 200, `{"album":{"artist":"Air","name":"Blue","image":null}}`, Result{State: Temporary}},
+		{"null row", 200, `{"album":{"artist":"Air","name":"Blue","image":[null]}}`, Result{State: Temporary}},
+		{"missing image text", 200, `{"album":{"artist":"Air","name":"Blue","image":[{"size":"large"}]}}`, Result{State: Temporary}},
+		{"null image text", 200, `{"album":{"artist":"Air","name":"Blue","image":[{"#text":null},{"#text":""}]}}`, Result{State: Temporary}},
 		{"wrong artist", 200, `{"album":{"artist":"Air Supply","name":"Blue","image":[{"#text":"https://cdn.test/cover.jpg"}]}}`, Result{State: Miss}},
 		{"malformed album", 200, `{"album":{"name":"Blue"}}`, Result{State: Temporary}},
 		{"ambiguous error", 200, `{"error":6,"message":"Album not found"}`, Result{State: Temporary}},
