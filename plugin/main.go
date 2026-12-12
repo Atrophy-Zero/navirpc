@@ -21,7 +21,10 @@ import (
 	"github.com/navidrome/navidrome/plugins/pdk/go/taskworker"
 )
 
-const centralClientID = "1522831068774924308"
+const (
+	centralClientID = "1522831068774924308"
+	fallbackImage   = "https://raw.githubusercontent.com/navidrome/navidrome/v0.65.0/resources/logo-192x192.png"
+)
 
 type plugin struct{}
 
@@ -45,7 +48,7 @@ func runtime() presence.Runtime {
 		Refresh: discord.Refresher{D: hostDoer{}}, Publisher: discord.Publisher{D: hostDoer{}},
 		Artwork: func() presence.ArtSettings {
 			policy, _ := readArtPolicy()
-			return presence.ArtSettings{Policy: policy}
+			return presence.ArtSettings{Policy: policy, Fallback: fallbackImage}
 		},
 		ArtFetch: fetchArt,
 		Schedule: schedule, CreateQueue: createQueue, Enqueue: enqueue, TaskStatus: taskStatus,
