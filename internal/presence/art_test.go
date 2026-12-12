@@ -250,24 +250,32 @@ func TestCutover_ProgressKeepsLookupForSameRequest(t *testing.T) {
 }
 
 func TestCutover_ChangedRequestDropsLateCover(t *testing.T) {
-	h := newCutover(t)
-	h.art = ArtSettings{Policy: ArtPolicy{Providers: []string{"itunes"}}, Fallback: testLogo}
-	h.ArtFetch = func(string, string) (art.Reply, error) {
-		r := releaseReport("playing", "one")
-		r.Track.AlbumArtist = "Other album artist"
-		h.must(h.PlaybackReport("u", h.now.Unix(), r))
-		return searchReply(), nil
+	for _, change := range []string{"album artist", "storefront"} {
+		t.Run(change, func(t *testing.T) {
+			h := newCutover(t)
+			h.art = ArtSettings{Policy: ArtPolicy{Providers: []string{"itunes"}}, Fallback: testLogo}
+			h.ArtFetch = func(string, string) (art.Reply, error) {
+				r := releaseReport("playing", "one")
+				if change == "storefront" {
+					h.art.Catalog.ITunesStorefront = "GB"
+				} else {
+					r.Track.AlbumArtist = "Other album artist"
+				}
+				h.must(h.PlaybackReport("u", h.now.Unix(), r))
+				return searchReply(), nil
+			}
+			h.must(h.Start())
+			h.drain()
+			h.advance(1)
+			h.release("u", "starting", "one")
+			h.must(h.step())
+			h.must(h.step())
+			if i := h.intentRecord(); i.Seq != 2 || i.PlaySeq != 1 || h.store.rows[artPrefix+"u"] != nil || h.store.rows["v2:w:a:u"] != nil {
+				t.Fatal("late result crossed a request change")
+			}
+			h.artwork("card-1", "one", testLogo)
+		})
 	}
-	h.must(h.Start())
-	h.drain()
-	h.advance(1)
-	h.release("u", "starting", "one")
-	h.must(h.step())
-	h.must(h.step())
-	if i := h.intentRecord(); i.Seq != 2 || i.PlaySeq != 1 || h.store.rows[artPrefix+"u"] != nil || h.store.rows["v2:w:a:u"] != nil {
-		t.Fatal("late result crossed a request change")
-	}
-	h.artwork("card-1", "one", testLogo)
 }
 
 func TestCutover_ResumeIgnoresMemoFromInterruptedSave(t *testing.T) {

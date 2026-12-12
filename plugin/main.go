@@ -47,8 +47,8 @@ func runtime() presence.Runtime {
 		ReadBindings: readBindings, HasGrant: hasGrant,
 		Refresh: discord.Refresher{D: hostDoer{}}, Publisher: discord.Publisher{D: hostDoer{}},
 		Artwork: func() presence.ArtSettings {
-			policy, _ := readArtPolicy()
-			return presence.ArtSettings{Policy: policy, Fallback: fallbackImage}
+			settings, _ := readArtSettings()
+			return settings
 		},
 		ArtFetch: fetchArt,
 		Schedule: schedule, CreateQueue: createQueue, Enqueue: enqueue, TaskStatus: taskStatus,
@@ -56,6 +56,14 @@ func runtime() presence.Runtime {
 			pdk.Log(pdk.LogDebug, fmt.Sprintf("navirpc: scan setup %s, visits %s", setup, visits))
 		},
 	}
+}
+
+func readArtSettings() (presence.ArtSettings, error) {
+	policy, err := readArtPolicy()
+	storefront, _ := host.ConfigGet("itunes_storefront")
+	return presence.ArtSettings{
+		Policy: policy, Fallback: fallbackImage, Catalog: art.CatalogInputs{ITunesStorefront: storefront},
+	}, err
 }
 
 func readArtPolicy() (presence.ArtPolicy, error) {
@@ -99,8 +107,11 @@ func hasGrant(user string) (bool, error) {
 
 func (plugin) OnInit() error {
 	err := runtime().Start()
-	if _, artErr := readArtPolicy(); artErr != nil {
+	settings, artErr := readArtSettings()
+	if _, ok := art.NormalizeITunesStorefront(settings.Catalog.ITunesStorefront); artErr != nil {
 		pdk.Log(pdk.LogWarn, "navirpc: invalid artwork provider config, skipping cover lookups")
+	} else if !ok && slices.Contains(settings.Policy.Providers, "itunes") {
+		pdk.Log(pdk.LogWarn, "navirpc: invalid itunes storefront, skipping itunes")
 	}
 	b := configuredBindings()
 	if !b.Complete {

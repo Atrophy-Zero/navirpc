@@ -11,13 +11,38 @@ func init() {
 	registerCatalog("itunes", prepareITunes)
 }
 
-func prepareITunes(m Meta, _ CatalogInputs) CatalogRequest {
+func NormalizeITunesStorefront(raw string) (string, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", true
+	}
+	if len(s) != 2 {
+		return "", false
+	}
+	for _, c := range []byte(s) {
+		if (c < 'A' || c > 'Z') && (c < 'a' || c > 'z') {
+			return "", false
+		}
+	}
+	return strings.ToUpper(s), true
+}
+
+func prepareITunes(m Meta, in CatalogInputs) CatalogRequest {
+	country, ok := NormalizeITunesStorefront(in.ITunesStorefront)
+	if !ok {
+		return CatalogRequest{unavailable: true}
+	}
 	artist, album, ok := albumQuery(m)
 	if !ok {
 		return CatalogRequest{}
 	}
 	q := url.Values{"term": {artist + " " + album}, "entity": {"album"}, "media": {"music"}, "limit": {"5"}}
-	return catalogRequest("itunes", []string{artist, album, q.Get("entity"), q.Get("media"), q.Get("limit")}, func(fetch Fetch) Result {
+	identity := []string{artist, album, q.Get("entity"), q.Get("media"), q.Get("limit")}
+	if country != "" {
+		q.Set("country", country)
+		identity = append(identity, country)
+	}
+	return catalogRequest("itunes", identity, func(fetch Fetch) Result {
 		r, err := fetch(http.MethodGet, "https://itunes.apple.com/search?"+q.Encode())
 		if err != nil {
 			return Result{State: Temporary}

@@ -49,7 +49,8 @@ type Meta struct {
 type Fetch func(method, endpoint string) (Reply, error)
 
 type CatalogInputs struct {
-	LastFMKey string
+	LastFMKey        string
+	ITunesStorefront string
 }
 
 type catalogFactory func(Meta, CatalogInputs) CatalogRequest
@@ -147,12 +148,19 @@ func words(s string) string {
 }
 
 func editionBase(s string) string {
-	for _, suffix := range []string{" deluxe edition", " expanded edition", " anniversary edition", " remastered", " remaster"} {
-		if base, ok := strings.CutSuffix(s, suffix); ok && base != "" {
-			return base
+	for {
+		next := s
+		for _, suffix := range []string{" deluxe edition", " expanded edition", " anniversary edition", " remastered", " remaster"} {
+			if base, ok := strings.CutSuffix(s, suffix); ok && base != "" {
+				next = base
+				break
+			}
 		}
+		if next == s {
+			return s
+		}
+		s = next
 	}
-	return s
 }
 
 func albumScore(artist, album, otherArtist, otherAlbum string) int {

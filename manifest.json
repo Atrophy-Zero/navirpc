@@ -34,6 +34,11 @@
           "description": "Ordered cover sources for the whole instance. Sources higher in the list take priority. Remove a source to disable it or leave the list empty to skip cover lookups.",
           "items": { "type": "string", "enum": ["coverartarchive", "itunes"] },
           "default": ["coverartarchive", "itunes"]
+        },
+        "itunes_storefront": {
+          "type": "string",
+          "title": "iTunes storefront",
+          "description": "Two-letter storefront code for iTunes cover searches, such as GB or US. Leave blank to use the iTunes default."
         }
       }
     }

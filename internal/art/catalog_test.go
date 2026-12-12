@@ -92,6 +92,43 @@ func TestITunes_MissVersusTemporary(t *testing.T) {
 	}
 }
 
+func TestITunes_StorefrontChangesRequestAndKey(t *testing.T) {
+	m := Meta{Artist: "Air", Album: "Blue"}
+	request := func(s string) CatalogRequest {
+		return PrepareCatalog("itunes", m, CatalogInputs{ITunesStorefront: s})
+	}
+	legacy := request("")
+	gb := request(" gb ")
+	us := request("US")
+	if legacy.key != catalogKey("itunes", []string{"Air", "Blue", "album", "music", "5"}) ||
+		gb.key != request("GB").key || gb.key == legacy.key || gb.key == us.key {
+		t.Fatal("storefront keys lost their scope")
+	}
+	gb.Resolve(func(method, endpoint string) (Reply, error) {
+		if method != "GET" || endpoint != "https://itunes.apple.com/search?country=GB&entity=album&limit=5&media=music&term=Air+Blue" {
+			t.Fatalf("storefront request: %s %s", method, endpoint)
+		}
+		return Reply{Status: 200, Body: []byte(`{"results":[]}`)}, nil
+	})
+	if got := request("UK&").Resolve(func(string, string) (Reply, error) {
+		t.Fatal("invalid storefront sent a request")
+		return Reply{}, nil
+	}).Result(); got.State != Unavailable {
+		t.Fatalf("invalid storefront: %+v", got)
+	}
+}
+
+func TestITunes_MatchesStackedEditionLabels(t *testing.T) {
+	const image = "https://cdn.test/cover.jpg"
+	req := PrepareCatalog("itunes", Meta{Artist: "Cocteau Twins", Album: "Blue Bell Knoll"}, CatalogInputs{})
+	got := req.Resolve(func(string, string) (Reply, error) {
+		return Reply{Status: 200, Body: []byte(`{"results":[{"artistName":"Cocteau Twins","collectionName":"Blue Bell Knoll (Remastered) [Remastered]","artworkUrl100":"` + image + `"}]}`)}, nil
+	}).Result()
+	if got != (Result{State: Hit, URL: image}) {
+		t.Fatalf("stacked edition labels: %+v", got)
+	}
+}
+
 func TestITunes_KeepsCredibleMatchWithIncompleteRows(t *testing.T) {
 	const image = "https://cdn.test/cover.jpg"
 	req := PrepareCatalog("itunes", Meta{Artist: "Air", Album: "Blue"}, CatalogInputs{})

@@ -66,6 +66,13 @@ func (r Runtime) artConfig() artConfig {
 	if slices.Contains(c.Policy.Providers, art.NativeProvider) && c.native.Allowed {
 		key = strconv.AppendQuote(key, c.NativeRevision)
 	}
+	if slices.Contains(c.Policy.Providers, "itunes") {
+		if country, ok := art.NormalizeITunesStorefront(c.Catalog.ITunesStorefront); !ok {
+			key = append(key, 0, '!')
+		} else if country != "" {
+			key = strconv.AppendQuote(append(key, 0), country)
+		}
+	}
 	hash := sha256.Sum256(key)
 	c.policyID = hex.EncodeToString(hash[:])
 	return c
