@@ -6,7 +6,7 @@ import (
 )
 
 func init() {
-	register("template", func(s map[string]string) (Provider, error) {
+	register("template", func(s map[string]string) (legacyProvider, error) {
 		if s["pattern"] == "" {
 			return nil, errors.New("template provider needs a pattern")
 		}

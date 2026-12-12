@@ -1,6 +1,9 @@
 package art
 
-import "testing"
+import (
+	"slices"
+	"testing"
+)
 
 func TestBuild(t *testing.T) {
 	ps := Build([]ProviderConfig{
@@ -12,7 +15,7 @@ func TestBuild(t *testing.T) {
 	if len(ps) != 2 {
 		t.Fatalf("want 2 built providers, got %d", len(ps))
 	}
-	if _, ok := ps[0].(CAA); !ok {
+	if _, ok := ps[0].(legacyCAA); !ok {
 		t.Fatalf("first provider should be CAA, got %T", ps[0])
 	}
 	if _, ok := ps[1].(Template); !ok {
@@ -25,7 +28,7 @@ func TestDefaultProviders_BuildWhole(t *testing.T) {
 	if len(ps) != 2 {
 		t.Fatalf("default chain builds whole: %d providers", len(ps))
 	}
-	if _, ok := ps[0].(CAA); !ok {
+	if _, ok := ps[0].(legacyCAA); !ok {
 		t.Fatalf("caa leads the default chain: %T", ps[0])
 	}
 }
@@ -38,5 +41,25 @@ func TestConfiguredPolicy_OnlyAbsentDefaults(t *testing.T) {
 	}
 	if got := ConfiguredPolicy("", false); got != "coverartarchive,itunes" {
 		t.Fatalf("absent art config: %q", got)
+	}
+}
+
+func TestParseProviders_OnlyAbsentDefaults(t *testing.T) {
+	defaults := []string{"coverartarchive"}
+	if got, err := ParseProviders("", false, defaults); err != nil || !slices.Equal(got, defaults) {
+		t.Fatalf("defaults: %v, %v", got, err)
+	}
+	if got, err := ParseProviders("[]", true, defaults); err != nil || len(got) != 0 {
+		t.Fatalf("empty policy: %v, %v", got, err)
+	}
+	if got, err := ParseProviders(`["lastfm","navidrome","itunes"]`, true, defaults); err != nil ||
+		!slices.Equal(got, []string{"lastfm", "navidrome", "itunes"}) {
+		t.Fatalf("explicit order: %v, %v", got, err)
+	}
+	for _, raw := range []string{"", "null", `["itunes",`, `["itunes",42]`, `["itunes",null]`, `["itunes","secret"]`} {
+		if got, err := ParseProviders(raw, true, defaults); len(got) != 0 || err == nil ||
+			(err.Error() != "invalid artwork provider list" && err.Error() != "invalid artwork provider name") {
+			t.Fatalf("invalid policy: %v, %v", got, err)
+		}
 	}
 }

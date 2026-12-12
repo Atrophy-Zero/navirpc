@@ -1,7 +1,7 @@
 package art
 
 // resolves the first provider that hits.
-func Chain(ps []Provider, m Meta, get Getter) (string, bool) {
+func Chain(ps []legacyProvider, m Meta, get Getter) (string, bool) {
 	for _, p := range ps {
 		if url, ok := p.Resolve(m, get); ok {
 			return url, true

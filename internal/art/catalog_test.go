@@ -1,0 +1,183 @@
+package art
+
+import (
+	"errors"
+	"testing"
+	"time"
+)
+
+const (
+	frontGroup = "48140466-cff6-3222-bd55-63c27e43190d"
+	frontURL   = "https://coverartarchive.org/release-group/" + frontGroup + "/front"
+)
+
+func TestCatalog_AdvancesWithoutFetchingPixels(t *testing.T) {
+	m := Meta{RGID: frontGroup, AlbumArtist: "Air & Co", Artist: "Guest", Album: "Blue"}
+	n := 0
+	fetch := func(method, endpoint string) (Reply, error) {
+		n++
+		switch {
+		case n == 1 && method == "HEAD" && endpoint == frontURL:
+			return Reply{Status: 404}, nil
+		case n == 2 && method == "GET" && endpoint == "https://itunes.apple.com/search?entity=album&limit=5&media=music&term=Air+%26+Co+Blue":
+			return Reply{Status: 200, Body: []byte(`{"results":[
+				{"artistName":"Air & Co","collectionName":"Blue (Deluxe Edition)","artworkUrl100":"https://cdn.test/d.jpg"},
+				{"artistName":"Air","collectionName":"Blue","artworkUrl100":"https://cdn.test/no.jpg"},
+				{"artistName":"Air & Co","collectionName":"Blue","artworkUrl100":"https://cdn.test/100x100bb.jpg"},
+				{"artistName":"Air & Co","collectionName":"Blue","artworkUrl100":"https://cdn.test/later.jpg"}]}`)}, nil
+		default:
+			t.Fatalf("unexpected fetch: %s %s", method, endpoint)
+			return Reply{}, nil
+		}
+	}
+	if got := PrepareCatalog("coverartarchive", m, CatalogInputs{}).Resolve(fetch).Result(); got.State != Miss {
+		t.Fatalf("missing front: %+v", got)
+	}
+	if got := PrepareCatalog("itunes", m, CatalogInputs{}).Resolve(fetch).Result(); got != (Result{State: Hit, URL: "https://cdn.test/100x100bb.jpg"}) {
+		t.Fatalf("catalog match: %+v", got)
+	}
+}
+
+func TestCAA_FrontEvidence(t *testing.T) {
+	at := time.Date(2026, 12, 12, 0, 0, 0, 0, time.UTC)
+	for _, tt := range []struct {
+		name  string
+		reply Reply
+		want  Result
+	}{
+		{"redirect", Reply{Status: 307, Headers: map[string]string{"location": "/thumb.jpg"}}, Result{State: Hit, URL: frontURL}},
+		{"bad redirect", Reply{Status: 307, Headers: map[string]string{"location": "https:///thumb.jpg"}}, Result{State: Temporary}},
+		{"direct image", Reply{Status: 200, Headers: map[string]string{"content-type": "Image/JPEG"}}, Result{State: Hit, URL: frontURL}},
+		{"direct html", Reply{Status: 200, Headers: map[string]string{"content-type": "text/html"}}, Result{State: Temporary}},
+		{"gone", Reply{Status: 410}, Result{State: Miss}},
+		{"unavailable", Reply{Status: 503, At: at, Headers: map[string]string{"retry-after": "Sat, 12 Dec 2026 00:00:41 GMT"}}, Result{State: Temporary, WaitMs: 41_000}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got := CAA{}.Resolve(Meta{RGID: frontGroup}, func(string, string) (Reply, error) { return tt.reply, nil })
+			if got != tt.want {
+				t.Fatalf("front evidence: %+v", got)
+			}
+		})
+	}
+	if got := (CAA{}).Resolve(Meta{RGID: "bogus"}, nil); got.State != Miss {
+		t.Fatalf("bad RGID: %+v", got)
+	}
+}
+
+func TestITunes_MissVersusTemporary(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		body string
+		want Outcome
+	}{
+		{"missing array", `{}`, Temporary},
+		{"bad JSON", `{"results":[`, Temporary},
+		{"empty array", `{"results":[]}`, Miss},
+		{"lookalikes", `{"results":[
+			{"artistName":"Air Supply","collectionName":"Blue","artworkUrl100":"https://cdn.test/no.jpg"},
+			{"artistName":"Air","collectionName":"Blue Train","artworkUrl100":"https://cdn.test/no.jpg"},
+			{"artistName":"Air","collectionName":"Blue","artworkUrl100":"http://cdn.test/insecure.jpg"}]}`, Miss},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got := iTunes{}.Resolve(Meta{Artist: "Air", Album: "Blue"}, func(string, string) (Reply, error) {
+				return Reply{Status: 200, Body: []byte(tt.body)}, nil
+			})
+			if got.State != tt.want || got.URL != "" {
+				t.Fatalf("search result: %+v", got)
+			}
+		})
+	}
+}
+
+func TestLastFM_ReturnsMatchingCover(t *testing.T) {
+	fetch := func(method, endpoint string) (Reply, error) {
+		if method != "GET" || endpoint != "https://ws.audioscrobbler.com/2.0/?album=Blue&api_key=synthetic&artist=Air&format=json&method=album.getInfo" {
+			t.Fatal("unexpected last.fm request")
+		}
+		return Reply{Status: 200, Body: []byte(`{"album":{"artist":"AIR","name":"Blue (Remastered)","image":[
+			{"#text":"https://cdn.test/cover.jpg","size":"large"},
+			{"#text":"https://cdn.test/2a96cbd8b46e442fc41c2b86b821562f.png","size":"mega"}]}}`)}, nil
+	}
+	got := LastFM{APIKey: "synthetic"}.Resolve(Meta{AlbumArtist: "Air", Artist: "Guest", Album: "Blue"}, fetch)
+	if got != (Result{State: Hit, URL: "https://cdn.test/cover.jpg"}) {
+		t.Fatalf("last.fm match: %+v", got)
+	}
+}
+
+func TestLastFM_OnlyAlbumEvidenceCanMiss(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		status int
+		body   string
+		want   Result
+	}{
+		{"no cover", 200, `{"album":{"artist":"Air","name":"Blue","image":[{"#text":""}]}}`, Result{State: Miss}},
+		{"wrong artist", 200, `{"album":{"artist":"Air Supply","name":"Blue","image":[{"#text":"https://cdn.test/cover.jpg"}]}}`, Result{State: Miss}},
+		{"malformed album", 200, `{"album":{"name":"Blue"}}`, Result{State: Temporary}},
+		{"ambiguous error", 200, `{"error":6,"message":"Album not found"}`, Result{State: Temporary}},
+		{"api throttle", 200, `{"error":29}`, Result{State: Temporary, WaitMs: 45_000}},
+		{"http throttle", 429, ``, Result{State: Temporary, WaitMs: 45_000}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got := LastFM{APIKey: "synthetic"}.Resolve(Meta{Artist: "Air", Album: "Blue"}, func(string, string) (Reply, error) {
+				headers := map[string]string{}
+				if tt.want.WaitMs != 0 {
+					headers["retry-after"] = "45"
+				}
+				return Reply{Status: tt.status, Body: []byte(tt.body), Headers: headers}, nil
+			})
+			if got != tt.want {
+				t.Fatalf("last.fm outcome: %+v", got)
+			}
+		})
+	}
+	got := LastFM{}.Resolve(Meta{Artist: "Air", Album: "Blue"}, func(string, string) (Reply, error) {
+		t.Fatal("last.fm sent a request without a key")
+		return Reply{}, nil
+	})
+	if got.State != Unavailable {
+		t.Fatalf("last.fm without key: %+v", got)
+	}
+}
+
+func TestNative_RequiresPermissionAndEvidence(t *testing.T) {
+	track := Meta{TrackID: "native-track", AlbumID: "release-mbid"}
+	const ref = "https://music.test/cover?sig=synthetic"
+	calls := 0
+	evidence := NativeReference{URL: ref}
+	p := Native{Sign: func(id string) (NativeReference, error) {
+		calls++
+		if id != "native-track" {
+			t.Fatalf("signed wrong ID: %q", id)
+		}
+		return evidence, nil
+	}}
+	if got := p.Resolve(track, nil); got.State != Unavailable || calls != 0 {
+		t.Fatalf("native picked with no permission: %d, %+v", calls, got)
+	}
+	p.Allowed = true
+	if got := p.Resolve(track, nil); got != (Result{State: Temporary}) {
+		t.Fatalf("signer success passed as evidence: %+v", got)
+	}
+	evidence.Cover = CoverPresent
+	if got := p.Resolve(track, nil); got != (Result{State: Temporary}) {
+		t.Fatalf("unqualified delivery passed as evidence: %+v", got)
+	}
+	evidence.Reachable = true
+	if got := p.Resolve(track, nil); got != (Result{State: Hit, URL: ref}) {
+		t.Fatalf("qualified native reference: %+v", got)
+	}
+	evidence.Cover = CoverAbsent
+	if got := p.Resolve(track, nil); got != (Result{State: Miss}) {
+		t.Fatalf("no-cover reply: %+v", got)
+	}
+}
+
+func TestCatalog_DropsTransportDetails(t *testing.T) {
+	got := iTunes{}.Resolve(Meta{Artist: "Air", Album: "Blue"}, func(string, string) (Reply, error) {
+		return Reply{}, errors.New("synthetic request data")
+	})
+	if got != (Result{State: Temporary}) {
+		t.Fatalf("transport outcome: %+v", got)
+	}
+}

@@ -2,19 +2,21 @@ package art
 
 import (
 	"encoding/json"
+	"net/http"
 	"net/url"
 	"strings"
 )
 
 func init() {
-	register("itunes", func(map[string]string) (Provider, error) { return iTunes{}, nil })
+	register("itunes", func(map[string]string) (legacyProvider, error) { return legacyITunes{}, nil })
+	registerCatalog("itunes", func(CatalogInputs) catalogProvider { return iTunes{} })
 }
 
 // looks album art up by artist and album name via the iTunes Search API, no api key.
 // the catch-all fallback for a track CAA can't resolve by mbid.
-type iTunes struct{}
+type legacyITunes struct{}
 
-func (iTunes) Resolve(m Meta, get Getter) (string, bool) {
+func (legacyITunes) Resolve(m Meta, get Getter) (string, bool) {
 	if get == nil || m.Artist == "" || m.Album == "" {
 		return "", false
 	}
@@ -51,4 +53,49 @@ func (iTunes) Resolve(m Meta, get Getter) (string, bool) {
 func nameOverlap(a, b string) bool {
 	na, nb := strings.ToLower(strings.TrimSpace(a)), strings.ToLower(strings.TrimSpace(b))
 	return na != "" && nb != "" && (strings.Contains(na, nb) || strings.Contains(nb, na))
+}
+
+type iTunes struct{}
+
+func (p iTunes) Resolve(m Meta, fetch Fetch) Result {
+	return p.request(m).Resolve(fetch).Result()
+}
+
+func (iTunes) request(m Meta) CatalogRequest {
+	artist, album, ok := albumQuery(m)
+	if !ok {
+		return CatalogRequest{}
+	}
+	q := url.Values{"term": {artist + " " + album}, "entity": {"album"}, "media": {"music"}, "limit": {"5"}}
+	return catalogRequest("itunes", []string{artist, album, q.Get("entity"), q.Get("media"), q.Get("limit")}, func(fetch Fetch) Result {
+		r, err := fetch(http.MethodGet, "https://itunes.apple.com/search?"+q.Encode())
+		if err != nil {
+			return Result{State: Temporary}
+		}
+		if r.Status != http.StatusOK {
+			return r.temporary()
+		}
+		var page struct {
+			Results *[]*struct {
+				Artist string `json:"artistName"`
+				Album  string `json:"collectionName"`
+				URL    string `json:"artworkUrl100"`
+			} `json:"results"`
+		}
+		if json.Unmarshal(r.Body, &page) != nil || page.Results == nil {
+			return r.temporary()
+		}
+		best := 0
+		result := Result{State: Miss}
+		for _, row := range *page.Results {
+			if row == nil {
+				return r.temporary()
+			}
+			score := albumScore(artist, album, row.Artist, row.Album)
+			if score > best && publicImage(row.URL) {
+				best, result = score, Result{State: Hit, URL: row.URL}
+			}
+		}
+		return result
+	})
 }

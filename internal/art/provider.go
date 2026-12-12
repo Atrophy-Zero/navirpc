@@ -1,10 +1,12 @@
 package art
 
 type Meta struct {
-	RGID    string // musicbrainz release-group id
-	AlbumID string // musicbrainz release id
-	Artist  string
-	Album   string
+	RGID        string // musicbrainz release-group id
+	AlbumID     string // musicbrainz release id
+	TrackID     string
+	Artist      string
+	AlbumArtist string
+	Album       string
 }
 
 // the outbound http a lookup provider uses to resolve art, template providers ignore it.
@@ -13,7 +15,7 @@ type Getter interface {
 	Get(url string) (body []byte, status int, err error)
 }
 
-type Provider interface {
+type legacyProvider interface {
 	Resolve(Meta, Getter) (url string, ok bool)
 }
 
@@ -28,7 +30,7 @@ type ProviderConfig struct {
 // first, the itunes catch-all behind it
 var DefaultProviders = []ProviderConfig{{Name: "coverartarchive"}, {Name: "itunes"}}
 
-type factory func(settings map[string]string) (Provider, error)
+type factory func(settings map[string]string) (legacyProvider, error)
 
 var registry = map[string]factory{}
 
@@ -37,8 +39,8 @@ func register(name string, f factory) { registry[name] = f }
 
 // turns the user's ordered provider configs into a chain, skipping any unknown name or
 // one whose factory rejects its settings.
-func Build(configs []ProviderConfig) []Provider {
-	var ps []Provider
+func Build(configs []ProviderConfig) []legacyProvider {
+	var ps []legacyProvider
 	for _, c := range configs {
 		f, ok := registry[c.Name]
 		if !ok {
