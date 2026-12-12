@@ -43,13 +43,31 @@ func runtime() presence.Runtime {
 		KV: kvStore{}, Now: time.Now,
 		ReadBindings: readBindings, HasGrant: hasGrant,
 		Refresh: discord.Refresher{D: hostDoer{}}, Publisher: discord.Publisher{D: hostDoer{}},
-		ArtPolicy: func() art.Policy { return art.ConfiguredPolicy(host.ConfigGet("art_providers")) },
-		ArtGetter: httpGetter{},
-		Schedule:  schedule, CreateQueue: createQueue, Enqueue: enqueue, TaskStatus: taskStatus,
+		Artwork: func() presence.ArtSettings {
+			policy, _ := readArtPolicy()
+			return presence.ArtSettings{Policy: policy}
+		},
+		ArtFetch: fetchArt,
+		Schedule: schedule, CreateQueue: createQueue, Enqueue: enqueue, TaskStatus: taskStatus,
 		ScanTiming: func(setup, visits time.Duration) {
 			pdk.Log(pdk.LogDebug, fmt.Sprintf("navirpc: scan setup %s, visits %s", setup, visits))
 		},
 	}
+}
+
+func readArtPolicy() (presence.ArtPolicy, error) {
+	supported := []string{"coverartarchive", "itunes"}
+	raw, present := host.ConfigGet("art_providers")
+	names, err := art.ParseProviders(raw, present, supported)
+	if err != nil {
+		return presence.ArtPolicy{}, err
+	}
+	for _, name := range names {
+		if !slices.Contains(supported, name) {
+			return presence.ArtPolicy{}, errors.New("unsupported artwork provider")
+		}
+	}
+	return presence.ArtPolicy{Providers: names, ShareCAA: true}, nil
 }
 
 func configuredBindings() auth.Bindings {
@@ -78,6 +96,9 @@ func hasGrant(user string) (bool, error) {
 
 func (plugin) OnInit() error {
 	err := runtime().Start()
+	if _, artErr := readArtPolicy(); artErr != nil {
+		pdk.Log(pdk.LogWarn, "navirpc: invalid artwork provider config, skipping cover lookups")
+	}
 	b := configuredBindings()
 	if !b.Complete {
 		pdk.Log(pdk.LogWarn, "navirpc: incomplete users config, absence won't retire a binding")

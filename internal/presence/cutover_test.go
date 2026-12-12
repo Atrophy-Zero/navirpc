@@ -10,7 +10,6 @@ import (
 	"testing"
 	"time"
 
-	"atrophy/navirpc/internal/art"
 	"atrophy/navirpc/internal/auth"
 )
 
@@ -71,7 +70,7 @@ type cutoverRig struct {
 	store     *cutoverKV
 	now       time.Time
 	granted   bool
-	policy    art.Policy
+	art       ArtSettings
 	renewals  int
 	remote    *remoteCards
 	queues    []string
@@ -99,7 +98,7 @@ func newCutover(t *testing.T) *cutoverRig {
 			return "bearer", "rotated-" + seed, 7200, nil
 		}),
 		Publisher:   h.remote,
-		ArtPolicy:   func() art.Policy { return h.policy },
+		Artwork:     func() ArtSettings { return h.art },
 		Schedule:    func(_, epoch, _ string) error { h.scheduled = epoch; return nil },
 		CreateQueue: h.register,
 		Enqueue:     h.enqueue,
@@ -467,9 +466,9 @@ func TestCutover_ScanSavesFailedVisit(t *testing.T) {
 	} {
 		h.store.rows[key] = []byte("{}")
 	}
-	h.ArtPolicy = func() art.Policy {
+	h.Artwork = func() ArtSettings {
 		h.now = h.now.Add(2 * scanBudget)
-		return ""
+		return ArtSettings{}
 	}
 	busy := errors.New("lane busy")
 	h.Enqueue = func(queue string, payload []byte) (string, error) {
@@ -567,52 +566,6 @@ func TestCutover_KeepaliveUpdatesCurrentCardWhenDue(t *testing.T) {
 	c := h.remote.visible["card-1"]
 	if len(h.remote.history) != 2 || c.op != update || c.card.Start != first.Start || c.card.End != first.End || h.renewals != 1 {
 		t.Fatalf("due keepalive: op=%q requests=%d renewals=%d", c.op, len(h.remote.history), h.renewals)
-	}
-}
-
-type cutoverGetter func(string) ([]byte, int, error)
-
-func (f cutoverGetter) Get(url string) ([]byte, int, error) { return f(url) }
-
-func TestCutover_ArtFinishesAfterPause(t *testing.T) {
-	h := newCutover(t)
-	h.policy = art.ConfiguredPolicy(`["itunes"]`, true)
-	h.ArtGetter = cutoverGetter(func(string) ([]byte, int, error) {
-		h.advance(1)
-		h.must(h.play("paused", "phone", "one"))
-		return []byte(`{"results":[{"artistName":"Artist","collectionName":"Album","artworkUrl100":"https://example.invalid/cover"}]}`), 200, nil
-	})
-	h.must(h.Start())
-	h.drain()
-	h.advance(1)
-	h.must(h.play("playing", "phone", "one"))
-	// the card has to be up by the time the lookup delivers its pause
-	h.must(h.step())
-	h.must(h.step())
-	if h.store.artTTL != 0 || h.renewals != 1 || len(h.remote.history) != 1 || len(h.pending) != 1 {
-		t.Fatal("late art wrote a memo or spent publisher work")
-	}
-	h.drain()
-	if len(h.remote.visible) != 0 || h.ownerRecord().Active.Handle != "" {
-		t.Fatal("pause left the card up")
-	}
-}
-
-func TestCutover_ArtMemoWakesPublisher(t *testing.T) {
-	h := newCutover(t)
-	h.policy = art.ConfiguredPolicy(`["coverartarchive"]`, true)
-	h.must(h.Start())
-	h.drain()
-	h.advance(1)
-	report := cutoverReport("playing", "phone", "one")
-	report.Track.RGID = "fixture-release"
-	h.must(h.PlaybackReport("u", h.now.Unix(), report))
-	h.drain()
-	h.show("card-1", "one")
-	const cover = "https://coverartarchive.org/release-group/fixture-release/front"
-	if h.store.artTTL != 60 || h.renewals != 1 || len(h.remote.history) != 2 ||
-		h.remote.visible["card-1"].card.LargeImage != cover || h.ownerRecord().Active.LastCard.LargeImage != cover {
-		t.Fatal("memo missed its deadline or bypassed the publisher")
 	}
 }
 

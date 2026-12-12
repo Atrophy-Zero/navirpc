@@ -17,6 +17,7 @@ type mutation struct {
 	expiresMs int64
 	desired   Desired
 	look      Look
+	art       artSelection
 }
 
 func (m mutation) same(next mutation) bool {
@@ -82,13 +83,10 @@ func (r *OwnerRecord) due(s *BindingSession, op string, now int64) bool {
 
 func (o *Owner) workFor(user string, r *OwnerRecord, rev uint64, in ownerInputs, now int64) (mutation, error) {
 	m := r.action(rev, in, now)
-	if m.expiresMs == 0 || o.ReadArt == nil {
-		return r.render(m, in, "", now), nil
+	if m.expiresMs == 0 || o.readArt == nil {
+		return r.render(m, in, artSelection{}, now), nil
 	}
-	art, err := o.ReadArt(user, in.intent)
-	if err != nil {
-		art = ""
-	}
+	art, err := o.readArt(user, in.intent, rev)
 	now = o.Now().UnixMilli()
 	return r.render(r.action(rev, in, now), in, art, now), err
 }
@@ -108,8 +106,7 @@ func (r *OwnerRecord) action(rev uint64, in ownerInputs, now int64) mutation {
 		}
 		return mutation{}
 	}
-	if !matches || !in.granted || !in.intentOK || !validClock || i.Report.AtMs > now ||
-		r.bindingHeld(in.binding) || (r.RemovedEpoch == i.Epoch && i.Seq <= r.RemovedSeq) {
+	if !validClock || i.Report.AtMs > now || !r.allowsPlay(s, in) {
 		return mutation{}
 	}
 	op := create
@@ -122,7 +119,14 @@ func (r *OwnerRecord) action(rev uint64, in ownerInputs, now int64) mutation {
 	return mutation{rev: rev, op: op, epoch: i.Epoch, seq: i.Seq, expiresMs: expires}
 }
 
-func (r *OwnerRecord) render(m mutation, in ownerInputs, art string, now int64) mutation {
+func (r *OwnerRecord) allowsPlay(s *BindingSession, in ownerInputs) bool {
+	i := in.intent
+	return !s.NeedsClear && in.hasBinding && in.binding.Matches(s.Login) && in.granted &&
+		in.intentOK && i.Playing && !r.bindingHeld(in.binding) &&
+		(r.RemovedEpoch != i.Epoch || i.Seq > r.RemovedSeq)
+}
+
+func (r *OwnerRecord) render(m mutation, in ownerInputs, art artSelection, now int64) mutation {
 	if m.expiresMs == 0 {
 		return m
 	}
@@ -131,9 +135,10 @@ func (r *OwnerRecord) render(m mutation, in ownerInputs, art string, now int64) 
 	if !valid && r.LastGoodLook != nil {
 		look = *r.LastGoodLook
 	}
-	m.look = look
-	card, _ := MapReport(in.intent.Report, m.look.Prefs())
-	card.LargeImage = art
+	m.look, m.art = look, art
+	report := in.intent.Report
+	start, end, _, _ := playClock(report)
+	card := RenderCard(report.Track, look.Prefs(), start, end, art.image)
 	if sameCard(s.RejectedCard, card) ||
 		(sameCard(s.LastCard, card) && now-s.LastSuccessMs < keepaliveMs) {
 		return mutation{}

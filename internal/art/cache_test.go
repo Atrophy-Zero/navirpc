@@ -23,7 +23,7 @@ func TestCatalogCache_WaitingFrontDoesNotHideLowerCover(t *testing.T) {
 	recordCatalog(t, &c, front, 1_000, Reply{Status: 429, Headers: map[string]string{"retry-after": "45"}})
 	for _, request := range []CatalogRequest{front, other} {
 		if got := c.Plan([]CatalogSlot{sharedSlot(request), local}, 45_999, cacheFallback); got != (CatalogPlan{
-			Image: "https://cdn.test/blue.jpg", ImageIndex: 1, LookupIndex: -1, RecheckMs: 46_000,
+			Image: "https://cdn.test/blue.jpg", ImageIndex: 1, ImageUntilMs: 86_401_000, LookupIndex: -1, RecheckMs: 46_000,
 		}) {
 			t.Fatalf("waiting provider: %+v", got)
 		}

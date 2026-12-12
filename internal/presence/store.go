@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+
+	"atrophy/navirpc/internal/art"
 )
 
 type KV interface {
@@ -93,21 +95,36 @@ func (s runtimeStore) intent(user string) (Intent, bool, error) {
 	return i, true, nil
 }
 
-func (s runtimeStore) art(user string) (ArtMemo, bool, error) {
-	key, err := ListenerKey(ArtPrefix, user)
+func (s runtimeStore) catalog() (art.CatalogCache, error) {
+	b, found, err := s.Get(catalogKey)
 	if err != nil {
-		return ArtMemo{}, false, err
+		return art.CatalogCache{}, fmt.Errorf("read artwork catalog: %w", err)
 	}
-	var m ArtMemo
-	found, err := s.read(key, &m, "Key", "Image", "UntilMs")
-	if found && (m.Key.Epoch == "" || m.Key.TrackID == "" || m.Key.Policy == "" || m.UntilMs <= 0) {
-		return ArtMemo{}, false, errors.New("invalid art memo")
+	if !found {
+		return art.CatalogCache{}, nil
 	}
-	return m, found, err
+	return art.DecodeCatalogCache(b)
 }
 
-func (s runtimeStore) saveArt(user string, m ArtMemo, seconds int64) error {
-	key, err := ListenerKey(ArtPrefix, user)
+func (s runtimeStore) art(user string) (artMemo, error) {
+	key, err := ListenerKey(artPrefix, user)
+	if err != nil {
+		return artMemo{}, err
+	}
+	var m artMemo
+	found, err := s.read(key, &m, "For", "UntilMs", "Evidence")
+	if err != nil {
+		return artMemo{}, fmt.Errorf("read listener artwork: %w", err)
+	}
+	if found && (m.For.Epoch == "" || m.For.Player == "" || m.For.TrackID == "" ||
+		m.For.Policy == "" || m.For.Revision == 0 || m.UntilMs <= 0) {
+		return artMemo{}, errors.New("invalid art memo")
+	}
+	return m, nil
+}
+
+func (s runtimeStore) saveArt(user string, m artMemo, seconds int64) error {
+	key, err := ListenerKey(artPrefix, user)
 	if err != nil {
 		return err
 	}

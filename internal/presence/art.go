@@ -1,95 +1,279 @@
 package presence
 
-import "time"
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"slices"
+	"strconv"
 
-type ArtKey struct {
-	Epoch, TrackID, Policy string
+	"atrophy/navirpc/internal/art"
+	"atrophy/navirpc/internal/cardurl"
+)
+
+const (
+	artPrefix  = "v3:art:"
+	catalogKey = "v3:art-catalog"
+	caaRoute   = "coverartarchive"
+)
+
+type ArtPolicy struct {
+	Providers   []string
+	ShareCAA    bool
+	AllowNative bool
 }
 
-type ArtPlay struct {
-	Key     ArtKey
-	Track   Track
+type ArtSettings struct {
+	Policy         ArtPolicy
+	Fallback       string
+	Catalog        art.CatalogInputs
+	SignNative     func(trackID string) (art.NativeReference, error)
+	NativeRevision string
+}
+
+type artConfig struct {
+	ArtSettings
+	policyID string
+	native   art.Native
+}
+
+func (r Runtime) artConfig() artConfig {
+	if r.Artwork == nil {
+		return artConfig{}
+	}
+	c := artConfig{ArtSettings: r.Artwork()}
+	c.Policy.Providers, _ = art.ParseProviders("", false, c.Policy.Providers)
+	if u, ok := cardurl.ParseWeb(c.Fallback); !ok || u.Scheme != "https" {
+		c.Fallback = ""
+	}
+	c.native = art.Native{
+		Allowed: c.Policy.AllowNative && c.NativeRevision != "" && c.SignNative != nil,
+		Sign:    c.SignNative,
+	}
+	if len(c.Policy.Providers) == 0 {
+		return c
+	}
+	key := strconv.AppendBool(nil, c.Policy.ShareCAA)
+	for _, name := range c.Policy.Providers {
+		key = strconv.AppendQuote(key, name)
+	}
+	key = append(key, 0)
+	if slices.Contains(c.Policy.Providers, "lastfm") {
+		key = strconv.AppendQuote(key, c.Catalog.LastFMKey)
+	}
+	key = append(key, 0)
+	if slices.Contains(c.Policy.Providers, art.NativeProvider) && c.native.Allowed {
+		key = strconv.AppendQuote(key, c.NativeRevision)
+	}
+	hash := sha256.Sum256(key)
+	c.policyID = hex.EncodeToString(hash[:])
+	return c
+}
+
+type artStamp struct {
+	Epoch, Player, TrackID, Policy string
+	Revision                       uint64
+}
+
+type artMemo struct {
+	For      artStamp
+	UntilMs  int64
+	Evidence map[string]art.CatalogEvidence
+}
+
+type artPlay struct {
+	stamp artStamp
+	seq   uint64
+	meta  art.Meta
+	until int64
+}
+
+func (c artConfig) play(i Intent, epoch string, rev uint64, now int64) artPlay {
+	if c.policyID == "" || i.Epoch != epoch || !i.Playing || i.Report.AtMs > now {
+		return artPlay{}
+	}
+	_, _, until, ok := playClock(i.Report)
+	if !ok || until <= now {
+		return artPlay{}
+	}
+	t := i.Report.Track
+	return artPlay{
+		stamp: artStamp{Epoch: epoch, Player: i.Report.Player, TrackID: i.Report.TrackID, Policy: c.policyID, Revision: rev},
+		seq:   i.Seq,
+		meta:  art.Meta{TrackID: i.Report.TrackID, RGID: t.RGID, AlbumID: t.AlbumID, Artist: t.Artist, AlbumArtist: t.AlbumArtist, Album: t.Album},
+		until: until,
+	}
+}
+
+func (c artConfig) shares(name string) bool {
+	return name == caaRoute && c.Policy.ShareCAA && slices.Contains(c.Policy.Providers, name)
+}
+
+func (c artConfig) slots(p artPlay, m artMemo, catalog bool) []art.CatalogSlot {
+	slots := make([]art.CatalogSlot, len(c.Policy.Providers))
+	for i, name := range c.Policy.Providers {
+		if name == art.NativeProvider {
+			slots[i] = c.native.Slot(p.meta, m.Evidence[name])
+		} else if catalog {
+			slots[i] = art.CatalogSlot{Request: art.PrepareCatalog(name, p.meta, c.Catalog), Current: m.Evidence[name], Share: c.shares(name)}
+		}
+	}
+	return slots
+}
+
+type artGuard struct{ policy, fallback string }
+
+func (c artConfig) guard() artGuard { return artGuard{c.policyID, c.Fallback} }
+
+type artSelection struct {
+	image   string
+	guard   artGuard
 	untilMs int64
 }
 
-type ArtMemo struct {
-	Key     ArtKey
-	Image   string
-	UntilMs int64
-}
-
-func CurrentArtPlay(intent Intent, epoch, policy string, nowMs int64) (ArtPlay, bool) {
-	r := intent.Report
-	if policy == "" || epoch == "" || intent.Epoch != epoch || !intent.Playing ||
-		r.TrackID == "" || r.AtMs > nowMs {
-		return ArtPlay{}, false
+func (r Runtime) selectArt(user, epoch string, i Intent, rev uint64) (artSelection, error) {
+	c := r.artConfig()
+	selected := artSelection{image: c.Fallback, guard: c.guard()}
+	p := c.play(i, epoch, rev, r.Now().UnixMilli())
+	if p.seq == 0 {
+		return selected, nil
 	}
-	_, _, until, ok := playClock(r)
-	if !ok || nowMs >= until {
-		return ArtPlay{}, false
+	_, memo, plan, err := r.planArt(user, c, p)
+	if err == nil {
+		selected.image, selected.untilMs = plan.Image, plan.ImageUntilMs
+		if plan.ImageIndex >= 0 && memo.Evidence[c.Policy.Providers[plan.ImageIndex]].URL == plan.Image {
+			selected.untilMs = min(selected.untilMs, memo.UntilMs)
+		}
 	}
-	return ArtPlay{Key: ArtKey{Epoch: epoch, TrackID: r.TrackID, Policy: policy}, Track: r.Track, untilMs: until}, true
+	return selected, err
 }
 
-func (m ArtMemo) ImageFor(play ArtPlay, nowMs int64) (string, bool) {
-	if play.Key == (ArtKey{}) || m.Key != play.Key || nowMs >= min(m.UntilMs, play.untilMs) {
-		return "", false
+func (r Runtime) planArt(user string, c artConfig, p artPlay) (art.CatalogCache, artMemo, art.CatalogPlan, error) {
+	s := runtimeStore{r.KV}
+	cache, err := s.catalog()
+	if err != nil {
+		return cache, artMemo{}, art.CatalogPlan{}, err
 	}
-	return m.Image, true
+	var memo artMemo
+	if p.stamp.Revision != 0 {
+		memo, err = s.art(user)
+		if err != nil {
+			return cache, artMemo{}, art.CatalogPlan{}, err
+		}
+	}
+	now := r.Now().UnixMilli()
+	if memo.For != p.stamp || now >= memo.UntilMs {
+		memo = artMemo{For: p.stamp}
+	}
+	return cache, memo, cache.Plan(c.slots(p, memo, r.ArtFetch != nil), now, c.Fallback), nil
 }
 
-type ArtWorker struct {
-	Epoch       string
-	Now         func() time.Time
-	ReadCurrent func(user string) (Intent, string, error)
-	ReadMemo    func(user string) (ArtMemo, bool, error)
-	Resolve     func(ArtPlay) (string, error)
-	SaveMemo    func(user string, memo ArtMemo, ttlSeconds int64) error
-	Enqueue     func(user string) error
+func (r Runtime) liveArt(user, epoch string) (artConfig, artPlay, error) {
+	if ok, err := r.ready(epoch); err != nil || !ok {
+		return artConfig{}, artPlay{}, err
+	}
+	o := r.owner(epoch)
+	rec, _, err := o.Store.LoadOwner(user)
+	if err != nil || rec.Active == nil || rec.Active.Login.Dead {
+		return artConfig{}, artPlay{}, err
+	}
+	in := o.inputs(user)
+	if in.err != nil || !rec.allowsPlay(rec.Active, in) {
+		return artConfig{}, artPlay{}, in.err
+	}
+	c := r.artConfig()
+	return c, c.play(in.intent, epoch, rec.Active.Revision, r.Now().UnixMilli()), nil
 }
 
-func (w ArtWorker) Wake(user string) error {
-	if _, err := ListenerKey(ArtPrefix, user); err != nil {
+func (r Runtime) runArt(user, epoch string) error {
+	c, play, err := r.liveArt(user, epoch)
+	if err != nil || play.seq == 0 {
 		return err
 	}
-	memo, found, err := w.ReadMemo(user)
+	cache, memo, before, err := r.planArt(user, c, play)
+	if err != nil || before.LookupIndex < 0 {
+		return err
+	}
+	// KV read can stall too, check the play again before sending anything
+	c, live, err := r.liveArt(user, epoch)
+	if err != nil || live.stamp != play.stamp || live.seq != play.seq {
+		return err
+	}
+	now := r.Now().UnixMilli()
+	if now >= live.until {
+		return nil
+	}
+	if now >= memo.UntilMs {
+		memo.Evidence = nil
+	}
+	slots := c.slots(live, memo, r.ArtFetch != nil)
+	before = cache.Plan(slots, now, c.Fallback)
+	if before.LookupIndex < 0 {
+		return nil
+	}
+	slot := slots[before.LookupIndex]
+	name := c.Policy.Providers[before.LookupIndex]
+	observed, shared, err := r.resolveArt(epoch, c, live, name, slot, &cache)
 	if err != nil {
 		return err
 	}
-	intent, policy, err := w.ReadCurrent(user)
-	if err != nil {
+	// the listener memo and wake can't survive a skip
+	c, live, err = r.liveArt(user, epoch)
+	if err != nil || live.stamp != play.stamp || live.seq != play.seq {
 		return err
 	}
-	now := w.Now().UnixMilli()
-	play, ok := CurrentArtPlay(intent, w.Epoch, policy, now)
-	if !ok {
+	now = r.Now().UnixMilli()
+	if now >= live.until {
 		return nil
 	}
-	if _, hit := memo.ImageFor(play, now); found && hit {
-		return nil
+	if !shared && observed.Key != "" {
+		if memo.Evidence == nil {
+			memo.Evidence = make(map[string]art.CatalogEvidence)
+		}
+		memo.Evidence[name] = observed
+		memo.UntilMs = live.until
+		ttl := (live.until-now-1)/1000 + 1
+		if err := (runtimeStore{r.KV}).saveArt(user, memo, ttl); err != nil {
+			return fmt.Errorf("save listener artwork: %w", err)
+		}
+		c, live, err = r.liveArt(user, epoch)
+		if err != nil || live.stamp != play.stamp || live.seq != play.seq {
+			return err
+		}
+		now = r.Now().UnixMilli()
 	}
-	image, err := w.Resolve(play)
-	if err != nil {
-		return err
+	after := cache.Plan(c.slots(live, memo, r.ArtFetch != nil), now, c.Fallback)
+	var wakeErr error
+	if before.Image != after.Image {
+		wakeErr = r.wakeUser(epoch, user, "v2:w:a:")
 	}
+	if after.LookupIndex >= 0 {
+		return errors.Join(wakeErr, r.wake(epoch, "v3:w:art:"+user, artQueue, user))
+	}
+	return wakeErr
+}
 
-	// a slow lookup doesnt get to pick which song is still playing
-	intent, policy, err = w.ReadCurrent(user)
+func (r Runtime) resolveArt(epoch string, c artConfig, p artPlay, name string, slot art.CatalogSlot, cache *art.CatalogCache) (art.CatalogEvidence, bool, error) {
+	if name == art.NativeProvider {
+		e := c.native.Lookup(p.meta, slot.Current, func() int64 { return r.Now().UnixMilli() })
+		return e, false, nil
+	}
+	o := slot.Request.Resolve(r.ArtFetch)
+	now := r.Now().UnixMilli()
+	share := slot.Share && r.artConfig().shares(name)
+	ok, err := r.ready(epoch)
+	if err != nil || !ok {
+		return art.CatalogEvidence{}, false, err
+	}
+	b, err := cache.Record(o.WithSharing(share), now)
 	if err != nil {
-		return err
+		return art.CatalogEvidence{}, false, err
 	}
-	now = w.Now().UnixMilli()
-	current, ok := CurrentArtPlay(intent, w.Epoch, policy, now)
-	if !ok || current.Key != play.Key {
-		return nil
+	if b != nil {
+		if err := r.KV.Set(catalogKey, b); err != nil {
+			return art.CatalogEvidence{}, false, fmt.Errorf("save artwork catalog: %w", err)
+		}
 	}
-	ttl := (current.untilMs-now-1)/1000 + 1
-	result := ArtMemo{Key: play.Key, Image: image, UntilMs: current.untilMs}
-	if err := w.SaveMemo(user, result, ttl); err != nil {
-		return err
-	}
-	if image == "" {
-		return nil
-	}
-	return w.Enqueue(user)
+	return o.Evidence(slot.Current, now), share && b != nil, nil
 }

@@ -6,7 +6,7 @@
   "description": "Discord rich presence from Navidrome",
   "permissions": {
     "users": { "reason": "To set presence on behalf of Navidrome users" },
-    "http": { "reason": "To set presence and refresh tokens with Discord, and look up album art", "requiredHosts": ["discord.com", "itunes.apple.com"] },
+    "http": { "reason": "To set presence and refresh tokens with Discord, and look up album art", "requiredHosts": ["discord.com", "coverartarchive.org", "itunes.apple.com"] },
     "kvstore": { "reason": "To persist each user's Discord token and session" },
     "scheduler": { "reason": "To retry missed presence updates and clear expired playback" },
     "taskqueue": { "reason": "To process presence updates in order without blocking playback reports", "maxConcurrency": 4 }
@@ -31,7 +31,7 @@
         "art_providers": {
           "type": "array",
           "title": "Album art providers",
-          "description": "Ordered art sources for the whole instance, the first match wins. Remove one to disable it, reorder for priority, or leave the list empty for no art.",
+          "description": "Ordered cover sources for the whole instance. Remove a source to disable it, reorder for priority, or leave the list empty to skip cover lookups.",
           "items": { "type": "string", "enum": ["coverartarchive", "itunes"] },
           "default": ["coverartarchive", "itunes"]
         }

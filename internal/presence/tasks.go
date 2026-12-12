@@ -7,8 +7,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-
-	"atrophy/navirpc/internal/art"
 )
 
 const (
@@ -55,7 +53,10 @@ func (r Runtime) Execute(queue string, payload []byte) error {
 	case scanQueue:
 		return r.scan(l.Epoch, start)
 	case artQueue:
-		return r.runArt(user, l.Epoch)
+		if err := r.runArt(user, l.Epoch); err != nil {
+			return fmt.Errorf("art for %q: %w", user, err)
+		}
+		return nil
 	default:
 		return r.runOwner(user, l.Epoch)
 	}
@@ -91,9 +92,28 @@ func (r Runtime) wake(epoch, key, queue, payload string) error {
 	return nil
 }
 
-func (r Runtime) wakeArt(user, epoch, producer string, i Intent, policy art.Policy) error {
-	_, hit, err := r.cachedArt(user, epoch, i, policy)
-	if err != nil || hit {
+func (r Runtime) wakeReportArt(user, epoch string, i Intent) error {
+	c := r.artConfig()
+	p := c.play(i, epoch, 0, r.Now().UnixMilli())
+	if p.seq == 0 {
+		return nil
+	}
+	rec, _, err := (runtimeStore{r.KV}).LoadOwner(user)
+	if err != nil {
+		return err
+	}
+	if rec.Active != nil {
+		p.stamp.Revision = rec.Active.Revision
+	}
+	return r.wakeArt(user, epoch, "v2:w:ra:", c, p)
+}
+
+func (r Runtime) wakeArt(user, epoch, producer string, c artConfig, p artPlay) error {
+	if p.seq == 0 {
+		return nil
+	}
+	_, _, plan, err := r.planArt(user, c, p)
+	if err != nil || plan.LookupIndex < 0 {
 		return err
 	}
 	return r.wake(epoch, producer+user, artQueue, user)
@@ -129,7 +149,7 @@ func (r Runtime) scan(epoch string, start time.Time) error {
 		}
 	}
 
-	policy := r.ArtPolicy()
+	artEnabled := r.artConfig().policyID != ""
 	var visitsAt time.Time
 	after, err := ScanUsers(names, cursor.After, scanPage, func() bool {
 		now := r.Now()
@@ -147,12 +167,12 @@ func (r Runtime) scan(epoch string, start time.Time) error {
 			return err
 		}
 		wakeErr := r.wakeUser(epoch, user, "v2:w:s:")
-		if _, active := bindings.Active[user]; active && policy != "" {
-			i, found, err := s.intent(user)
-			if err != nil || !found {
+		if _, active := bindings.Active[user]; active && artEnabled {
+			c, play, err := r.liveArt(user, epoch)
+			if err != nil {
 				return errors.Join(wakeErr, err)
 			}
-			return errors.Join(wakeErr, r.wakeArt(user, epoch, "v2:w:m:", i, policy))
+			return errors.Join(wakeErr, r.wakeArt(user, epoch, "v2:w:m:", c, play))
 		}
 		return wakeErr
 	})

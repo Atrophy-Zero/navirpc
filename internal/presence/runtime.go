@@ -23,8 +23,8 @@ type Runtime struct {
 	HasGrant     func(string) (bool, error)
 	Refresh      auth.Refresher
 	Publisher    Publisher
-	ArtPolicy    func() art.Policy
-	ArtGetter    art.Getter
+	Artwork      func() ArtSettings
+	ArtFetch     art.Fetch
 	Schedule     func(cron, payload, id string) error
 	CreateQueue  func(name string) error
 	Enqueue      func(queue string, payload []byte) (string, error)
@@ -121,7 +121,7 @@ func (r Runtime) PlaybackReport(user string, sourceSecond int64, report Report) 
 	// a pending wake can start as soon as we look, the intent has to be saved first
 	wakeErr := r.wakeUser(load.Epoch, user, "v2:w:r:")
 	if next.Playing {
-		return errors.Join(wakeErr, r.wakeArt(user, load.Epoch, "v2:w:ra:", next, r.ArtPolicy()))
+		return errors.Join(wakeErr, r.wakeReportArt(user, load.Epoch, next))
 	}
 	return wakeErr
 }
@@ -142,80 +142,24 @@ func (r Runtime) ready(epoch string) (bool, error) {
 	return found && l.Ready && l.Epoch == epoch, err
 }
 
-func (r Runtime) runOwner(user, epoch string) error {
+func (r Runtime) owner(epoch string) Owner {
 	s := runtimeStore{r.KV}
-	owner := Owner{
+	return Owner{
 		Store: s, Now: r.Now, Epoch: epoch,
 		ReadLoad: s.load, ReadIntent: s.intent, ReadBindings: r.ReadBindings, HasGrant: r.HasGrant,
-		ReadArt: func(user string, intent Intent) (string, error) {
-			image, _, err := r.cachedArt(user, epoch, intent, r.ArtPolicy())
-			return image, err
+		readArt: func(user string, intent Intent, rev uint64) (artSelection, error) {
+			return r.selectArt(user, epoch, intent, rev)
 		},
-		Refresh: r.Refresh, Publisher: r.Publisher,
+		checkArt: func(g artGuard) bool { return g == r.artConfig().guard() },
+		Refresh:  r.Refresh, Publisher: r.Publisher,
 		Enqueue: func(user string) error { return r.wakeUser(epoch, user, "v2:w:o:") },
 	}
+}
+
+func (r Runtime) runOwner(user, epoch string) error {
+	owner := r.owner(epoch)
 	if err := owner.Wake(user); err != nil {
 		return fmt.Errorf("listener %q: %w", user, err)
-	}
-	return nil
-}
-
-func (r Runtime) cachedArt(user, epoch string, intent Intent, policy art.Policy) (string, bool, error) {
-	play, ok := CurrentArtPlay(intent, epoch, string(policy), r.Now().UnixMilli())
-	if !ok {
-		return "", true, nil
-	}
-	m, found, err := (runtimeStore{r.KV}).art(user)
-	if err != nil || !found {
-		return "", false, err
-	}
-	image, hit := m.ImageFor(play, r.Now().UnixMilli())
-	return image, hit, nil
-}
-
-func (r Runtime) runArt(user, epoch string) error {
-	s := runtimeStore{r.KV}
-	w := ArtWorker{
-		Epoch: epoch, Now: r.Now, ReadMemo: s.art,
-		ReadCurrent: func(user string) (Intent, string, error) {
-			ok, err := r.ready(epoch)
-			if err != nil || !ok {
-				return Intent{}, "", err
-			}
-			policy := r.ArtPolicy()
-			if policy == "" {
-				return Intent{}, "", nil
-			}
-			ok, err = r.Authorized(user)
-			if err != nil || !ok {
-				return Intent{}, "", err
-			}
-			i, _, err := s.intent(user)
-			return i, string(policy), err
-		},
-		Resolve: func(p ArtPlay) (string, error) {
-			t := p.Track
-			return art.Policy(p.Key.Policy).Resolve(art.Meta{
-				RGID: t.RGID, AlbumID: t.AlbumID, Artist: t.Artist, Album: t.Album,
-			}, r.ArtGetter), nil
-		},
-		SaveMemo: func(user string, memo ArtMemo, ttl int64) error {
-			ok, err := r.ready(epoch)
-			if err != nil || !ok {
-				return err
-			}
-			return s.saveArt(user, memo, ttl)
-		},
-		Enqueue: func(user string) error {
-			ok, err := r.ready(epoch)
-			if err != nil || !ok {
-				return err
-			}
-			return r.wakeUser(epoch, user, "v2:w:a:")
-		},
-	}
-	if err := w.Wake(user); err != nil {
-		return fmt.Errorf("art for %q: %w", user, err)
 	}
 	return nil
 }

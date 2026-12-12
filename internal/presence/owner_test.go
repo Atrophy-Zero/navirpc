@@ -681,12 +681,12 @@ func TestOwner_PauseDuringArtReadAbortsPublish(t *testing.T) {
 		return "bearer-next", "r2", 7200, nil
 	}
 	o := h.owner()
-	o.ReadArt = func(_ string, _ Intent) (string, error) {
+	o.readArt = func(_ string, _ Intent, _ uint64) (artSelection, error) {
 		if renewed && !paused {
 			paused = true
 			h.report("paused", "two")
 		}
-		return "https://example.test/cover", nil
+		return artSelection{image: "https://example.test/cover"}, nil
 	}
 	if err := o.Wake("u"); err != nil || !paused || len(h.remote.history) != 1 {
 		t.Fatalf("pause during art read spent a session request: %v", err)
@@ -703,11 +703,11 @@ func TestOwner_DispatchDoesNotRereadArt(t *testing.T) {
 	h.firstCard()
 	h.report("playing", "two")
 	o := h.owner()
-	o.ReadArt = func(_ string, _ Intent) (string, error) {
+	o.readArt = func(_ string, _ Intent, _ uint64) (artSelection, error) {
 		if savedOwner(t, h.store).Active.Pending != "" {
 			t.Error("art read after the dispatch reservation")
 		}
-		return "https://example.test/cover", nil
+		return artSelection{image: "https://example.test/cover"}, nil
 	}
 	if err := o.Wake("u"); err != nil {
 		t.Fatal(err)

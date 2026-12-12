@@ -26,7 +26,8 @@ type Owner struct {
 	ReadIntent   func(user string) (Intent, bool, error)
 	ReadBindings func() (auth.Bindings, error)
 	HasGrant     func(user string) (bool, error)
-	ReadArt      func(user string, intent Intent) (string, error)
+	readArt      func(user string, intent Intent, revision uint64) (artSelection, error)
+	checkArt     func(artGuard) bool
 	Refresh      auth.Refresher
 	Publisher    Publisher
 	Enqueue      func(user string) error
@@ -384,15 +385,23 @@ func (o *Owner) currentWork(user string, r *OwnerRecord, rev uint64) (mutation, 
 }
 
 func (o *Owner) checkedWork(user string, r *OwnerRecord, candidate mutation) (mutation, error) {
+	// the reservation write can outlive a policy edit without either the track or login changing
+	artOK := candidate.expiresMs == 0 || o.checkArt == nil || o.checkArt(candidate.art.guard)
 	if err := o.fence(); err != nil {
 		return mutation{}, err
 	}
 	in := o.inputs(user)
 	now := o.Now().UnixMilli()
 	next := r.action(candidate.rev, in, now)
-	art := ""
+	if next.expiresMs == 0 {
+		return next, in.err
+	}
+	if !artOK || (candidate.art.untilMs != 0 && now >= candidate.art.untilMs) {
+		return mutation{}, in.err
+	}
+	art := artSelection{}
 	if next.epoch == candidate.epoch && next.seq == candidate.seq {
-		art = candidate.desired.Act.LargeImage
+		art = candidate.art
 	}
 	return r.render(next, in, art, now), in.err
 }
@@ -432,6 +441,7 @@ func (o *Owner) send(user string, store OwnerStore, r *OwnerRecord, work mutatio
 	final, inputErr := o.checkedWork(user, &guard, work)
 	dispatchAt := o.Now()
 	if !work.same(final) || !s.canUse(login, dispatchAt.Unix()) ||
+		(work.art.untilMs != 0 && dispatchAt.UnixMilli() >= work.art.untilMs) ||
 		(work.expiresMs != 0 && dispatchAt.UnixMilli() >= work.expiresMs) {
 		*s, r.AttemptMs = prior, attempts
 		r.CleanupTurn, r.LastCleanup = cleanupTurn, lastCleanup

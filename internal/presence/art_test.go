@@ -1,98 +1,417 @@
 package presence
 
 import (
+	"bytes"
+	"errors"
+	"slices"
+	"strings"
 	"testing"
-	"time"
+	"testing/synctest"
+
+	"atrophy/navirpc/internal/art"
+	"atrophy/navirpc/internal/auth"
 )
 
-func TestLateArt_PauseWins(t *testing.T) {
-	h := newOwnerRig(t)
-	h.firstCard()
-	w := ArtWorker{
-		Epoch: h.load.Epoch, Now: func() time.Time { return time.UnixMilli(h.now) },
-		ReadCurrent: func(user string) (Intent, string, error) {
-			intent, _, err := h.intent(user)
-			return intent, "itunes", err
-		},
-		ReadMemo: func(string) (ArtMemo, bool, error) { return ArtMemo{}, false, nil },
-		Resolve: func(ArtPlay) (string, error) {
-			h.now += 1000
-			h.report("paused", "one")
-			h.wake()
-			return "https://example.test/one", nil
-		},
-		SaveMemo: func(string, ArtMemo, int64) error {
-			t.Fatal("late lookup saved a memo after pause")
-			return nil
-		},
-		Enqueue: func(string) error {
-			t.Fatal("late lookup woke the publisher")
-			return nil
-		},
+const (
+	testGroup = "48140466-cff6-3222-bd55-63c27e43190d"
+	testFront = "https://coverartarchive.org/release-group/" + testGroup + "/front"
+	testLogo  = "https://images.test/navidrome.png"
+	testCover = "https://images.test/100x100bb.jpg"
+)
+
+func frontReply(_, _ string) (art.Reply, error) {
+	return art.Reply{Status: 307, Headers: map[string]string{"location": "https://images.test/front.jpg"}}, nil
+}
+
+func searchReply() art.Reply {
+	return art.Reply{Status: 200, Body: []byte(`{"results":[{"artistName":"Album Artist","collectionName":"Album","artworkUrl100":"` + testCover + `"}]}`)}
+}
+
+func releaseReport(state, title string) Report {
+	r := cutoverReport(state, "phone", title)
+	r.Track.RGID, r.Track.AlbumArtist = testGroup, "Album Artist"
+	return r
+}
+
+func (h *cutoverRig) release(user, state, title string) {
+	h.t.Helper()
+	h.must(h.PlaybackReport(user, h.now.Unix(), releaseReport(state, title)))
+}
+
+func (h *cutoverRig) tick() {
+	h.t.Helper()
+	h.must(h.Tick(ScheduleID, h.scheduled, true))
+	h.drain()
+}
+
+func (h *cutoverRig) nextOn(queue, user string) {
+	h.t.Helper()
+	i := slices.IndexFunc(h.pending, func(task cutoverTask) bool {
+		return task.queue == queue && task.payload == user
+	})
+	if i < 0 {
+		h.t.Fatalf("no %s task for %s: %v", queue, user, h.pending)
 	}
-	if err := w.Wake("u"); err != nil || len(h.remote.visible) != 0 || len(h.remote.history) != 2 {
-		t.Fatalf("pause during lookup: err=%v visible=%d calls=%d", err, len(h.remote.visible), len(h.remote.history))
+	t := h.pending[i]
+	copy(h.pending[1:i+1], h.pending[:i])
+	h.pending[0] = t
+}
+
+func (h *cutoverRig) artwork(handle, title, image string) Activity {
+	h.t.Helper()
+	c, ok := h.remote.visible[handle]
+	if !ok || c.card.Details != title || c.card.LargeImage != image {
+		h.t.Fatalf("card %s: present=%v title=%q image=%q", handle, ok, c.card.Details, c.card.LargeImage)
+	}
+	return c.card
+}
+
+func TestCutover_ArtAdoptionAndMissedWake(t *testing.T) {
+	h := newCutover(t)
+	h.art = ArtSettings{Policy: ArtPolicy{Providers: []string{caaRoute}, ShareCAA: true}, Fallback: testLogo}
+	calls := 0
+	h.ArtFetch = func(method, url string) (art.Reply, error) {
+		calls++
+		if method != "HEAD" || url != testFront {
+			t.Fatal("not a CAA front request")
+		}
+		return frontReply(method, url)
+	}
+	h.must(h.Start())
+	old := []byte(`{"Key":{"Epoch":"` + h.scheduled + `","TrackID":"one","Policy":"coverartarchive"},"Image":"https://images.test/old","UntilMs":160000}`)
+	h.must(h.store.Set("v2:art:u", old))
+	h.advance(1)
+	h.release("u", "playing", "one")
+	h.nextOn(artQueue, "u")
+	h.must(h.step())
+	if calls != 0 || h.store.rows[OwnerPrefix+"u"] != nil {
+		t.Fatal("art adopted a binding")
+	}
+	h.nextOn(publishLane("u"), "u")
+	h.must(h.step())
+	first := h.artwork("card-1", "one", testLogo)
+	intent := bytes.Clone(h.store.rows[IntentPrefix+"u"])
+
+	h.must(h.step()) // startup scan recovers the lookup after adoption
+	h.nextOn(artQueue, "u")
+	h.refuse = "u"
+	if err := h.step(); err == nil || calls != 1 || h.store.rows[catalogKey] == nil {
+		t.Fatalf("missed artwork wake: calls=%d err=%v", calls, err)
+	}
+	for _, task := range h.pending {
+		h.status[task.id] = "failed"
+	}
+	h.pending = nil
+	h.refuse = ""
+	h.tick()
+	card := h.artwork("card-1", "one", testFront)
+	owner := h.ownerRecord().Active
+	if calls != 1 || h.renewals != 1 || owner.Revision != 1 || owner.LastCard.LargeImage != testFront ||
+		h.store.rows[artPrefix+"u"] != nil || !bytes.Equal(intent, h.store.rows[IntentPrefix+"u"]) ||
+		!bytes.Equal(old, h.store.rows["v2:art:u"]) || card.Start != first.Start || card.End != first.End {
+		t.Fatal("art recovery changed playback, clock or binding")
 	}
 }
 
-func TestArtWorker_ReusesCurrentTrackMemo(t *testing.T) {
-	r := ownerReport("phone", "one", "playing", 100_000)
-	r.PositionMs = 239_000
-	intent, _ := ApplyReport(Intent{}, r, reportEpoch)
-	now, policy := int64(130_500), "itunes"
-	var memo ArtMemo
-	var ttl int64
-	var resolves, wakes int
-	w := ArtWorker{
-		Epoch: reportEpoch, Now: func() time.Time { return time.UnixMilli(now) },
-		ReadCurrent: func(string) (Intent, string, error) { return intent, policy, nil },
-		ReadMemo:    func(string) (ArtMemo, bool, error) { return memo, memo.UntilMs != 0, nil },
-		Resolve: func(ArtPlay) (string, error) {
-			resolves++
-			return "https://example.test/one", nil
-		},
-		SaveMemo: func(_ string, result ArtMemo, seconds int64) error {
-			memo, ttl = result, seconds
-			return nil
-		},
-		Enqueue: func(string) error { wakes++; return nil },
+func TestCutover_ListenersShareOneLookup(t *testing.T) {
+	h := newCutover(t)
+	h.ReadBindings = func() (auth.Bindings, error) {
+		return auth.ParseBindings(`[{"username":"u","token":"seed"},{"username":"v","token":"other"}]`, "app"), nil
 	}
-	if err := w.Wake("u"); err != nil {
-		t.Fatal(err)
+	h.art = ArtSettings{Policy: ArtPolicy{Providers: []string{caaRoute}, ShareCAA: true}, Fallback: testLogo}
+	calls := 0
+	h.ArtFetch = func(method, url string) (art.Reply, error) {
+		calls++
+		return frontReply(method, url)
 	}
-	r.AtMs, r.PositionMs = 101_000, 239_500
-	intent, _ = ApplyReport(intent, r, reportEpoch)
-	if err := w.Wake("u"); err != nil {
-		t.Fatal(err)
+	h.must(h.Start())
+	h.drain()
+	h.advance(1)
+	h.release("u", "playing", "one")
+	h.release("v", "playing", "two")
+	h.must(h.step())
+	h.artwork("card-1", "one", testLogo)
+	if calls != 0 {
+		t.Fatal("publisher looked up artwork")
 	}
-	play, _ := CurrentArtPlay(intent, reportEpoch, policy, now)
-	if image, ok := memo.ImageFor(play, now); !ok || image != "https://example.test/one" ||
-		resolves != 1 || wakes != 1 || ttl != 1 || memo.UntilMs != 131_000 {
-		t.Fatalf("memo: hit=%v lookups=%d wakes=%d ttl=%d until=%d", ok, resolves, wakes, ttl, memo.UntilMs)
-	}
-	if _, ok := memo.ImageFor(play, 131_000); ok {
-		t.Fatal("rounded storage TTL extended the memo")
+	h.must(h.step())
+	h.must(h.step())
+	h.artwork("card-2", "two", testFront)
+	h.drain()
+	h.artwork("card-1", "one", testFront)
+	if calls != 1 || h.renewals != 2 || len(h.remote.history) != 3 ||
+		h.ownerRecord().Active.LastCard.LargeImage != testFront || !bytes.Contains(h.store.rows[catalogKey], []byte(testFront)) {
+		t.Fatalf("shared artwork: lookups=%d requests=%d", calls, len(h.remote.history))
 	}
 }
 
-func TestArtMemo_RequiresCurrentTrackEpochAndPolicy(t *testing.T) {
-	intent, _ := ApplyReport(Intent{}, ownerReport("phone", "one", "playing", 100_000), reportEpoch)
-	play, _ := CurrentArtPlay(intent, reportEpoch, "itunes", 101_000)
-	memo := ArtMemo{Key: play.Key, UntilMs: 370_000}
-	if image, ok := memo.ImageFor(play, 101_000); !ok || image != "" {
-		t.Fatal("empty lookup result became a cache miss")
+func TestCutover_ArtFallsBackWithoutReadablePermittedCache(t *testing.T) {
+	var shared art.CatalogCache
+	req := art.PrepareCatalog(caaRoute, art.Meta{RGID: testGroup}, art.CatalogInputs{})
+	hit, err := shared.Record(req.Resolve(frontReply).WithSharing(true), 100_000)
+	if err != nil || len(hit) == 0 {
+		t.Fatalf("preloaded catalog: %v", err)
 	}
-	for _, key := range []ArtKey{
-		{Epoch: reportEpoch, TrackID: "two", Policy: "itunes"},
-		{Epoch: "new-load", TrackID: "one", Policy: "itunes"},
-		{Epoch: reportEpoch, TrackID: "one", Policy: "caa"},
+	for _, tc := range []struct {
+		name, raw string
+		readFails bool
+		cache     []byte
+	}{
+		{"disabled", "[]", false, hit},
+		{"malformed policy", `["coverartarchive",42]`, false, hit},
+		{"unreadable", `["coverartarchive"]`, true, hit},
+		{"corrupt cache", `["coverartarchive"]`, false, []byte(`{"v":2}`)},
 	} {
-		play.Key = key
-		if _, ok := memo.ImageFor(play, 101_000); ok {
-			t.Fatalf("old result matched %+v", key)
+		t.Run(tc.name, func(t *testing.T) {
+			h := newCutover(t)
+			h.ReadBindings = func() (auth.Bindings, error) {
+				return auth.ParseBindings(`[{"username":"u","token":"seed","config":"{\"small_image\":\"https://images.test/icon.png\"}"}]`, "app"), nil
+			}
+			names, _ := art.ParseProviders(tc.raw, true, nil)
+			h.art = ArtSettings{Policy: ArtPolicy{Providers: names, ShareCAA: true}, Fallback: testLogo}
+			h.ArtFetch = func(string, string) (art.Reply, error) {
+				t.Fatal("lookup without a readable and permitted cache")
+				return art.Reply{}, nil
+			}
+			h.must(h.Start())
+			h.drain()
+			h.must(h.store.Set(catalogKey, tc.cache))
+			if tc.readFails {
+				h.store.failGet = catalogKey
+			}
+			h.advance(1)
+			wantErr := tc.readFails || tc.name == "corrupt cache"
+			if err := h.PlaybackReport("u", h.now.Unix(), releaseReport("playing", "one")); (err != nil) != wantErr {
+				t.Fatalf("report cache error: %v", err)
+			}
+			if err := h.step(); (err != nil) != wantErr {
+				t.Fatalf("owner cache error: %v", err)
+			}
+			card := h.artwork("card-1", "one", testLogo)
+			if card.SmallImage != "https://images.test/icon.png" || h.ownerRecord().Active.LastCard.LargeImage != testLogo ||
+				len(h.pending) != 0 || !bytes.Equal(tc.cache, h.store.rows[catalogKey]) {
+				t.Fatal("lost independent assets or touched the cached observation")
+			}
+		})
+	}
+}
+
+func TestCutover_ArtPolicyChangesAtReservation(t *testing.T) {
+	h := newCutover(t)
+	h.art = ArtSettings{Policy: ArtPolicy{Providers: []string{caaRoute}, ShareCAA: true}, Fallback: testLogo}
+	h.ArtFetch = frontReply
+	h.must(h.Start())
+	h.drain()
+	h.advance(1)
+	h.release("u", "playing", "one")
+	h.drain()
+	h.artwork("card-1", "one", testFront)
+	h.Artwork = func() ArtSettings {
+		if bytes.Contains(h.store.rows[OwnerPrefix+"u"], []byte(`"Pending":"update"`)) {
+			h.art.Policy.Providers = nil
+		}
+		return h.art
+	}
+	h.advance(1)
+	h.release("u", "playing", "two")
+	h.drain()
+	h.artwork("card-1", "two", testLogo)
+	o := h.ownerRecord().Active
+	if len(h.remote.history) != 3 || o.Pending != "" || o.Revision != 1 || o.LastCard.LargeImage != testLogo || h.renewals != 1 {
+		t.Fatal("policy edit at reservation leaked the old cover or changed the binding")
+	}
+}
+
+func TestCutover_RetryKeepsLowerCoverUntilUpgrade(t *testing.T) {
+	h := newCutover(t)
+	h.art = ArtSettings{Policy: ArtPolicy{Providers: []string{caaRoute, "itunes"}, ShareCAA: true}, Fallback: testLogo}
+	front, search := 0, 0
+	h.ArtFetch = func(method, url string) (art.Reply, error) {
+		switch {
+		case method == "HEAD" && url == testFront:
+			front++
+			if front == 1 {
+				return art.Reply{Status: 429, Headers: map[string]string{"retry-after": "20"}}, nil
+			}
+			return frontReply(method, url)
+		case method == "GET" && strings.HasPrefix(url, "https://itunes.apple.com/search?"):
+			search++
+			return searchReply(), nil
+		default:
+			t.Fatal("unexpected metadata request")
+			return art.Reply{}, nil
 		}
 	}
-	if _, ok := CurrentArtPlay(intent, reportEpoch, "", 101_000); ok {
-		t.Fatal("disabled art selected a play")
+	h.must(h.Start())
+	h.drain()
+	h.advance(1)
+	h.release("u", "playing", "one")
+	h.must(h.step())
+	h.artwork("card-1", "one", testLogo)
+	h.must(h.step())
+	if front != 1 || search != 0 || len(h.remote.history) != 1 {
+		t.Fatal("an art turn spent more than one request or published")
+	}
+	h.drain()
+	first := h.artwork("card-1", "one", testCover)
+	memo := h.store.rows[artPrefix+"u"]
+	if h.store.artTTL != 60 || !bytes.Contains(memo, []byte(testCover)) || bytes.Contains(h.store.rows[catalogKey], []byte(testCover)) {
+		t.Fatal("display-only result escaped its current play")
+	}
+	h.advance(19)
+	r := releaseReport("playing", "one")
+	r.PositionMs = 19_000
+	h.must(h.PlaybackReport("u", h.now.Unix(), r))
+	h.must(h.Tick(ScheduleID, h.scheduled, true))
+	h.must(h.step())
+	h.must(h.step())
+	if slices.ContainsFunc(h.pending, func(task cutoverTask) bool { return task.queue == artQueue }) {
+		t.Fatalf("early retry: pending=%v front=%d search=%d publishes=%d", h.pending, front, search, len(h.remote.history))
+	}
+	h.drain()
+	if front != 1 || search != 1 || len(h.remote.history) != 2 {
+		t.Fatal("ordinary progress repeated work")
+	}
+	h.advance(1)
+	h.tick()
+	got := h.artwork("card-1", "one", testFront)
+	if front != 2 || search != 1 || h.renewals != 1 || got.Start != first.Start || got.End != first.End {
+		t.Fatal("retry missed the current card or moved its progress clock")
+	}
+}
+
+func TestCutover_BlockedArtDoesNotHoldEitherClear(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newCutover(t)
+		h.ReadBindings = func() (auth.Bindings, error) {
+			return auth.ParseBindings(`[{"username":"u","token":"seed"},{"username":"v","token":"other"}]`, "app"), nil
+		}
+		h.art = ArtSettings{Policy: ArtPolicy{Providers: []string{caaRoute}, ShareCAA: true}, Fallback: testLogo}
+		started, release := make(chan struct{}), make(chan struct{})
+		h.ArtFetch = func(method, url string) (art.Reply, error) {
+			close(started)
+			<-release
+			return frontReply(method, url)
+		}
+		h.must(h.Start())
+		h.drain()
+		h.advance(1)
+		h.must(h.play("playing", "phone", "other track"))
+		h.must(h.PlaybackReport("v", h.now.Unix(), cutoverReport("playing", "phone", "two")))
+		h.nextOn(publishLane("u"), "u")
+		h.must(h.step())
+		h.nextOn(publishLane("v"), "v")
+		h.must(h.step())
+		h.artwork("card-1", "other track", testLogo)
+		h.artwork("card-2", "two", testLogo)
+		h.advance(1)
+		h.release("u", "playing", "three")
+		h.nextOn(artQueue, "u")
+		done := make(chan error, 1)
+		go func() { done <- h.step() }()
+		<-started
+		h.advance(1)
+		h.release("u", "paused", "three")
+		h.must(h.PlaybackReport("v", h.now.Unix(), cutoverReport("paused", "phone", "two")))
+		h.drain()
+		intent, owner := h.store.rows[IntentPrefix+"u"], h.store.rows[OwnerPrefix+"u"]
+		if publishLane("u") == publishLane("v") || len(h.remote.visible) != 0 || len(h.remote.history) != 4 ||
+			h.ownerRecord().Active.Handle != "" || h.intentRecord().Playing {
+			t.Error("clear waited for the catalog")
+		}
+		close(release)
+		h.must(<-done)
+		if len(h.pending) != 0 || len(h.remote.history) != 4 || h.store.rows[artPrefix+"u"] != nil ||
+			h.store.rows[catalogKey] == nil || !bytes.Equal(intent, h.store.rows[IntentPrefix+"u"]) ||
+			!bytes.Equal(owner, h.store.rows[OwnerPrefix+"u"]) {
+			t.Fatal("late public art touched the paused listener")
+		}
+	})
+}
+
+func TestCutover_LateDisplayCoverLosesAuthority(t *testing.T) {
+	for _, change := range []string{"skip", "revoke", "rebind", "key change"} {
+		t.Run(change, func(t *testing.T) {
+			h := newCutover(t)
+			h.art = ArtSettings{Policy: ArtPolicy{Providers: []string{"lastfm"}}, Fallback: testLogo}
+			h.art.Catalog.LastFMKey = "fixture-key"
+			bindings := auth.ParseBindings(`[{"username":"u","token":"seed"}]`, "app")
+			h.ReadBindings = func() (auth.Bindings, error) { return bindings, nil }
+			h.ArtFetch = func(string, string) (art.Reply, error) {
+				switch change {
+				case "skip":
+					h.advance(1)
+					h.must(h.play("playing", "phone", "two"))
+				case "revoke":
+					h.granted = false
+				case "rebind":
+					bindings = auth.ParseBindings(`[{"username":"u","token":"replacement"}]`, "app")
+				case "key change":
+					h.art.Catalog.LastFMKey = "replacement-key"
+				}
+				return art.Reply{Status: 200, Body: []byte(`{"album":{"artist":"Album Artist","name":"Album","image":[{"#text":"` + testCover + `"}]}}`)}, nil
+			}
+			h.must(h.Start())
+			h.drain()
+			h.advance(1)
+			h.release("u", "playing", "one")
+			h.must(h.step())
+			h.artwork("card-1", "one", testLogo)
+			owner := bytes.Clone(h.store.rows[OwnerPrefix+"u"])
+			h.must(h.step())
+			if h.store.rows[artPrefix+"u"] != nil || h.store.rows[catalogKey] != nil || h.store.rows["v2:w:a:u"] != nil ||
+				!bytes.Equal(owner, h.store.rows[OwnerPrefix+"u"]) || len(h.remote.history) != 1 {
+				t.Fatalf("late cover: memo=%v catalog=%v wake=%v owner changed=%v requests=%d",
+					h.store.rows[artPrefix+"u"] != nil, h.store.rows[catalogKey] != nil, h.store.rows["v2:w:a:u"] != nil,
+					!bytes.Equal(owner, h.store.rows[OwnerPrefix+"u"]), len(h.remote.history))
+			}
+			h.ArtFetch = nil
+			h.tick()
+			switch change {
+			case "skip":
+				h.artwork("card-1", "two", testLogo)
+			case "revoke":
+				if len(h.remote.visible) != 0 || h.ownerRecord().Active.Handle != "" {
+					t.Fatal("revoked grant left a card up")
+				}
+			case "rebind":
+				o := h.ownerRecord().Active
+				if len(h.remote.visible) != 1 || h.remote.visible[o.Handle].card.LargeImage != testLogo ||
+					o.Revision != 2 || o.Login.Refresh != "rotated-replacement" {
+					t.Fatal("art crossed the binding change")
+				}
+			case "key change":
+				h.artwork("card-1", "one", testLogo)
+			}
+		})
+	}
+}
+
+func TestCutover_NativeArtStaysBehindPermission(t *testing.T) {
+	h := newCutover(t)
+	h.art = ArtSettings{Policy: ArtPolicy{Providers: []string{art.NativeProvider}}, Fallback: testLogo, NativeRevision: "fixture-grant"}
+	signs := 0
+	const signed = "https://images.test/cover?sig=fixture"
+	h.art.SignNative = func(id string) (art.NativeReference, error) {
+		signs++
+		if id != "one" {
+			return art.NativeReference{}, errors.New("incorrect native track id")
+		}
+		return art.NativeReference{URL: signed, Cover: art.CoverPresent, Reachable: true}, nil
+	}
+	h.must(h.Start())
+	h.drain()
+	h.advance(1)
+	h.release("u", "playing", "one")
+	h.drain()
+	h.artwork("card-1", "one", testLogo)
+	if signs != 0 {
+		t.Fatal("native route signed without permission")
+	}
+	h.art.Policy.AllowNative = true
+	h.tick()
+	h.artwork("card-1", "one", signed)
+	if signs != 1 || h.store.rows[catalogKey] != nil || h.ownerRecord().Active.LastCard.LargeImage != signed {
+		t.Fatal("native reference went through the catalog")
 	}
 }

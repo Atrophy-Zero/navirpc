@@ -21,6 +21,18 @@ type Native struct {
 	Sign    func(trackID string) (NativeReference, error)
 }
 
+func (p Native) Slot(m Meta, current CatalogEvidence) CatalogSlot {
+	if !p.Allowed || p.Sign == nil || m.TrackID == "" {
+		return CatalogSlot{}
+	}
+	return CatalogSlot{native: catalogKey(NativeProvider, []string{m.TrackID}), Current: current}
+}
+
+func (p Native) Lookup(m Meta, previous CatalogEvidence, nowMs func() int64) CatalogEvidence {
+	result := p.Resolve(m)
+	return evidence(catalogKey(NativeProvider, []string{m.TrackID}), result, previous, nowMs())
+}
+
 func (p Native) Resolve(m Meta) Result {
 	if !p.Allowed || p.Sign == nil || m.TrackID == "" {
 		return Result{State: Unavailable}

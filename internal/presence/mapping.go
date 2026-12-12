@@ -55,37 +55,6 @@ type Prefs struct {
 	Buttons           []Button
 }
 
-// MapReport returns false for an invalid clock. The caller still decides whether the play is eligible
-func MapReport(r Report, prefs Prefs) (Activity, bool) {
-	start, end, _, ok := playClock(r)
-	if !ok {
-		return Activity{}, false
-	}
-	return mapActivity(r.Track, prefs, start, end), true
-}
-
-func mapActivity(t Track, prefs Prefs, start, end int64) Activity {
-	a := Activity{
-		Type:              activityType(prefs.Type),
-		Name:              render(prefs.Header, t),
-		Platform:          "desktop",
-		Details:           render(prefs.Details, t),
-		DetailsURL:        render(prefs.DetailsURL, t),
-		State:             render(prefs.State, t),
-		StateURL:          render(prefs.StateURL, t),
-		StatusDisplayType: statusDisplayType(prefs.StatusDisplayType),
-		Start:             start,
-		End:               end,
-		LargeText:         render(prefs.LargeText, t),
-		SmallImage:        render(prefs.SmallImage, t),
-		SmallText:         render(prefs.SmallText, t),
-	}
-	for _, b := range prefs.Buttons {
-		a.Buttons = append(a.Buttons, Button{Label: render(b.Label, t), URL: render(b.URL, t)})
-	}
-	return a
-}
-
 func RenderCard(t Track, p Prefs, start, end int64, image string) Activity {
 	const textLimit, labelLimit, linkLimit = 128, 32, 256
 	values := linkValues(t)

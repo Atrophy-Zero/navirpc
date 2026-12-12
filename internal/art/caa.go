@@ -15,18 +15,7 @@ const (
 )
 
 func init() {
-	register(caaSource, func(map[string]string) (legacyProvider, error) { return legacyCAA{}, nil })
 	registerCatalog(caaSource, prepareCAA)
-}
-
-// the default provider when art is on, Cover Art Archive by release-group mbid.
-type legacyCAA struct{}
-
-func (legacyCAA) Resolve(m Meta, _ Getter) (string, bool) {
-	if m.RGID == "" {
-		return "", false
-	}
-	return caaFront + m.RGID + "/front", true
 }
 
 var groupID = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)

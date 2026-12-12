@@ -42,13 +42,15 @@ type CatalogSlot struct {
 	Request CatalogRequest
 	Current CatalogEvidence
 	Share   bool
+	native  string
 }
 
 type CatalogPlan struct {
-	Image       string
-	ImageIndex  int
-	LookupIndex int
-	RecheckMs   int64
+	Image        string
+	ImageIndex   int
+	ImageUntilMs int64
+	LookupIndex  int
+	RecheckMs    int64
 }
 
 // Plan takes permitted slots in order. Pass current evidence only after checking the listener's play
@@ -57,11 +59,15 @@ func (c CatalogCache) Plan(slots []CatalogSlot, nowMs int64, fallback string) Ca
 	p := CatalogPlan{Image: fallback, ImageIndex: -1, LookupIndex: -1}
 	for i, slot := range slots {
 		req := slot.Request
-		if req.key == "" {
+		key, validImage := req.key, catalogImage
+		if slot.native != "" {
+			key, validImage = slot.native, httpsImage
+		}
+		if key == "" {
 			continue
 		}
 		var e, shared CatalogEvidence
-		if slot.Current.activeFor(req.key, nowMs) {
+		if slot.Current.activeFor(key, nowMs, validImage) {
 			e = slot.Current
 		}
 		if e.State != Hit && slot.Share {
@@ -71,7 +77,7 @@ func (c CatalogCache) Plan(slots []CatalogSlot, nowMs int64, fallback string) Ca
 			}
 		}
 		if e.State == Hit {
-			p.Image, p.ImageIndex = e.URL, i
+			p.Image, p.ImageIndex, p.ImageUntilMs = e.URL, i, e.ExpiresMs
 			p.recheck(e.ExpiresMs)
 			break
 		}
@@ -132,9 +138,9 @@ func (e CatalogEvidence) validShared() bool {
 	return e.State != Hit || sharedCAAFront(e.Key, e.URL)
 }
 
-func (e CatalogEvidence) activeFor(key string, nowMs int64) bool {
+func (e CatalogEvidence) activeFor(key string, nowMs int64, validImage func(string) bool) bool {
 	return key != "" && e.Key == key && e.ExpiresMs > nowMs && e.valid() &&
-		(e.State != Hit || catalogImage(e.URL))
+		(e.State != Hit || validImage(e.URL))
 }
 
 func (e CatalogEvidence) valid() bool {
@@ -155,13 +161,17 @@ func (e CatalogEvidence) valid() bool {
 
 // Evidence keeps a lookup usable on the current play even when it can't go in the shared cache
 func (o CatalogObservation) Evidence(previous CatalogEvidence, nowMs int64) CatalogEvidence {
-	if o.key == "" {
+	return evidence(o.key, o.result, previous, nowMs)
+}
+
+func evidence(key string, result Result, previous CatalogEvidence, nowMs int64) CatalogEvidence {
+	if key == "" {
 		return CatalogEvidence{}
 	}
-	e := CatalogEvidence{Key: o.key, State: o.result.State}
-	switch o.result.State {
+	e := CatalogEvidence{Key: key, State: result.State}
+	switch result.State {
 	case Hit:
-		e.URL = o.result.URL
+		e.URL = result.URL
 		e.DueMs = catalogDeadline(nowMs, catalogHitMs)
 		e.ExpiresMs = e.DueMs
 	case Miss:
@@ -169,10 +179,10 @@ func (o CatalogObservation) Evidence(previous CatalogEvidence, nowMs int64) Cata
 		e.ExpiresMs = e.DueMs
 	case Temporary:
 		e.Failures = 1
-		if previous.State == Temporary && previous.activeFor(o.key, nowMs) {
+		if previous.State == Temporary && previous.Key == key && previous.ExpiresMs > nowMs && previous.valid() {
 			e.Failures = min(previous.Failures+1, len(catalogBackoffMs))
 		}
-		e.DueMs = catalogDeadline(nowMs, max(catalogBackoffMs[e.Failures-1], o.result.WaitMs))
+		e.DueMs = catalogDeadline(nowMs, max(catalogBackoffMs[e.Failures-1], result.WaitMs))
 		// a retry coming due doesnt erase the last failure, otherwise every retry starts at 15s
 		e.ExpiresMs = catalogDeadline(e.DueMs, catalogHitMs)
 	default:

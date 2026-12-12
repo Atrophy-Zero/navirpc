@@ -35,6 +35,15 @@ type Reply struct {
 	At      time.Time
 }
 
+type Meta struct {
+	RGID        string
+	AlbumID     string
+	TrackID     string
+	Artist      string
+	AlbumArtist string
+	Album       string
+}
+
 // Fetch sends one metadata request without following redirects. Reply headers are lowercase
 // and At is the receipt time for HTTP-date retry hints
 type Fetch func(method, endpoint string) (Reply, error)

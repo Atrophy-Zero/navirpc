@@ -19,7 +19,6 @@ const (
 	OwnerVersion = 2
 	OwnerPrefix  = "v2:owner:"
 	IntentPrefix = "v2:intent:"
-	ArtPrefix    = "v2:art:"
 	LoadKey      = "v2:load"
 	ScanKey      = "v2:scan"
 )
@@ -94,7 +93,7 @@ type OwnerStore interface {
 
 func ListenerKey(prefix, user string) (string, error) {
 	switch prefix {
-	case OwnerPrefix, IntentPrefix, ArtPrefix:
+	case OwnerPrefix, IntentPrefix, artPrefix:
 	default:
 		return "", errors.New("invalid listener key prefix")
 	}
