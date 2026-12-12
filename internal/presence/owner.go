@@ -1,7 +1,6 @@
 package presence
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -69,7 +68,18 @@ func (o *Owner) inputs(user string) ownerInputs {
 }
 
 func validIntent(i Intent) bool {
-	if i.Epoch == "" || i.Seq == 0 || i.Report.Player == "" || i.Report.TrackID == "" || i.Report.AtMs <= 0 {
+	if i.Epoch == "" {
+		return false
+	}
+	for _, mark := range i.Terminals {
+		if mark.Player == "" || mark.TrackID == "" || mark.AtMs <= i.Report.AtMs {
+			return false
+		}
+	}
+	if i.Seq == 0 {
+		return !i.Playing && i.Report == (Report{}) && len(i.Displaced) == 0 && len(i.Terminals) != 0
+	}
+	if i.Report.Player == "" || i.Report.TrackID == "" || i.Report.AtMs <= 0 {
 		return false
 	}
 	switch i.Report.State {
@@ -88,7 +98,7 @@ func (o *Owner) ready() (bool, error) {
 	if err != nil || !found {
 		return false, err
 	}
-	if l.Version != OwnerVersion || l.Epoch == "" || l.StartedMs <= 0 {
+	if !l.valid() {
 		return false, errors.New("invalid publisher load")
 	}
 	return l.Ready && l.Epoch == o.Epoch, nil
@@ -175,16 +185,33 @@ func (r *OwnerRecord) reportHolds() (bool, error) {
 	check := func(s *BindingSession) {
 		if s.Pending != "" && !s.HoldReported {
 			s.HoldReported, changed = true, true
-			notice = errors.Join(notice, fmt.Errorf("revision %d: prior %s may still be live", s.Revision, s.Pending))
+			notice = errors.Join(notice, s.holdNotice())
 		}
 	}
 	if r.Active != nil {
 		check(r.Active)
 	}
 	for i := range r.Retiring {
-		check(&r.Retiring[i])
+		s := &r.Retiring[i]
+		// a lost result save can leave the hold and the old login in the reservation
+		if s.scrubHeldLogin() {
+			changed = true
+		}
+		check(s)
 	}
 	return changed, notice
+}
+
+func (s *BindingSession) scrubHeldLogin() bool {
+	if s.Pending == "" || (s.Login == (auth.Stored{}) && len(s.RejectedBearers) == 0) {
+		return false
+	}
+	s.Login, s.RejectedBearers = auth.Stored{}, nil
+	return true
+}
+
+func (s *BindingSession) holdNotice() error {
+	return fmt.Errorf("revision %d: unconfirmed Discord %s, session requests for this connection are held and won't retry", s.Revision, s.Pending)
 }
 
 func (r *OwnerRecord) syncBinding(in ownerInputs, epoch string) (bool, error) {
@@ -207,9 +234,7 @@ func (r *OwnerRecord) syncBinding(in ownerInputs, epoch string) (bool, error) {
 		if old.Handle != "" && old.Login.Dead && old.Pending == "" {
 			old.Pending = remove
 		}
-		if old.Pending != "" {
-			old.Login, old.RejectedBearers = auth.Stored{}, nil
-		}
+		old.scrubHeldLogin()
 		r.Retiring = append(r.Retiring, old)
 		r.Active, changed = nil, true
 		r.pruneRetiring()
@@ -312,7 +337,7 @@ func (o *Owner) run(user string, store OwnerStore, r *OwnerRecord, candidate mut
 	prior := s.Login
 	login, renewErr := auth.EnsureFresh(user, tokens, o.Refresh, o.Now().Unix())
 	if tokens.saveErr != nil {
-		return errors.Join(notice, renewErr)
+		return errors.Join(notice, fmt.Errorf("save credential result: %w", tokens.saveErr))
 	}
 	if firstRenewal && errors.Is(renewErr, auth.ErrRenewalRefused) {
 		s.RenewalTried = false
@@ -332,6 +357,8 @@ func (o *Owner) run(user string, store OwnerStore, r *OwnerRecord, candidate mut
 	if renewErr != nil {
 		if !s.Login.Dead {
 			s.backOff(o.Now().UnixMilli(), "")
+		} else if errors.Is(renewErr, auth.ErrInvalidGrant) {
+			renewErr = fmt.Errorf("reconnect required: %w", renewErr)
 		}
 		r.takeTurn(rev, active)
 		return errors.Join(notice, renewErr, store.SaveOwner(user, *r))
@@ -429,6 +456,12 @@ func (o *Owner) send(user string, store OwnerStore, r *OwnerRecord, work mutatio
 	finishedAt := o.Now().UnixMilli()
 	r.AttemptMs[len(r.AttemptMs)-1] = max(now, finishedAt)
 	recoverNow := r.finish(s, work, handle, wireErr, finishedAt)
+	if s.Pending != "" {
+		wireErr = errors.Join(wireErr, s.holdNotice())
+		if !active {
+			s.scrubHeldLogin()
+		}
+	}
 	r.pruneRetiring()
 	saveErr := store.SaveOwner(user, *r)
 	if saveErr != nil {
@@ -445,18 +478,4 @@ func (r *OwnerRecord) takeTurn(rev uint64, active bool) {
 	if !active {
 		r.LastCleanup = rev
 	}
-}
-
-func decodeLook(raw string, prior *Look) Look {
-	if raw == "" {
-		return Look{}
-	}
-	var look *Look
-	if json.Unmarshal([]byte(raw), &look) == nil && look != nil {
-		return *look
-	}
-	if prior != nil {
-		return *prior
-	}
-	return Look{}
 }

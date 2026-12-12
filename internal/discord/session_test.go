@@ -145,11 +145,10 @@ func TestClear_Succeeds(t *testing.T) {
 
 func TestClear_RateLimitSurfaces(t *testing.T) {
 	f := &fakeDoer{resp: Response{StatusCode: 429, Headers: map[string]string{"retry-after": "2"}}}
-	ps, err := presence.Reconcile("u", presence.Desired{Seq: 2, Kind: "clear"},
-		presence.PubState{PublishedSeq: 1, SessionToken: "held"}, Publisher{D: f}, creds(), 1000)
+	err := (Publisher{D: f}).Clear("u", "held", creds())
 	wire, ok := errors.AsType[*presence.SessionError](err)
-	if !ok || wire.Op != "delete" || wire.Kind != presence.Throttled || ps.RateLimitedUntil != 3000 {
-		t.Fatalf("clear rate window: until=%d err=%v", ps.RateLimitedUntil, err)
+	if !ok || wire.Op != "delete" || wire.Kind != presence.Throttled || wire.WaitMs != 2000 {
+		t.Fatalf("clear rate limit: %v", err)
 	}
 }
 
@@ -162,31 +161,29 @@ func TestClear_HeldSessionNeedsBearer(t *testing.T) {
 	}
 }
 
-func TestClear_Unrecognized400KeepsSession(t *testing.T) {
+func TestClear_Unrecognized400(t *testing.T) {
 	f := &fakeDoer{resp: Response{StatusCode: 400, Body: []byte(`{"code":50014,"message":"private-value"}`)}}
-	ps, err := presence.Reconcile("u", presence.Desired{Seq: 2, Kind: "clear"},
-		presence.PubState{PublishedSeq: 1, SessionToken: "held"}, Publisher{D: f}, creds(), 1000)
+	err := (Publisher{D: f}).Clear("u", "held", creds())
 	wire, ok := errors.AsType[*presence.SessionError](err)
 	if !ok || wire.Op != "delete" || wire.Kind != presence.Unclassified || wire.Status != 400 || wire.Code != 50014 {
 		t.Fatalf("unrecognized delete response: %v", err)
 	}
-	if ps.SessionToken != "held" || ps.PublishedSeq != 1 || strings.Contains(err.Error(), "private-value") {
-		t.Fatal("failed clear dropped state or exposed response")
+	if strings.Contains(err.Error(), "private-value") {
+		t.Fatal("failed clear exposed response")
 	}
 }
 
-func TestPublish_RejectedCardKeepsSession(t *testing.T) {
+func TestPublish_RejectedCard(t *testing.T) {
 	body := `{"code":50035,"errors":{"activities":{"0":{"name":{"_errors":[{"code":"BASE_TYPE_REQUIRED","message":"private-value"}]}}}}}`
 	f := &fakeDoer{resp: Response{StatusCode: 400, Body: []byte(body)}}
-	ps, err := presence.Reconcile("u", presence.Desired{Seq: 2, Kind: "play"},
-		presence.PubState{PublishedSeq: 1, SessionToken: "held"}, Publisher{D: f}, creds(), 1000)
+	_, err := (Publisher{D: f}).Publish("u", presence.Desired{}, "held", creds())
 	wire, ok := errors.AsType[*presence.SessionError](err)
 	if !ok || wire.Op != "update" || wire.Kind != presence.CardRejected || wire.Status != 400 || wire.Code != 50035 {
 		t.Fatalf("rejected activity classification: %v", err)
 	}
-	if ps.SessionToken != "held" || ps.PublishedSeq != 1 || f.calls != 1 ||
-		!strings.Contains(string(f.got.Body), `"token":"held"`) || strings.Contains(err.Error(), "private-value") {
-		t.Fatal("rejected update dropped state, tried another request or exposed response")
+	if f.calls != 1 || !strings.Contains(string(f.got.Body), `"token":"held"`) ||
+		strings.Contains(err.Error(), "private-value") {
+		t.Fatal("rejected update retried or exposed response")
 	}
 }
 

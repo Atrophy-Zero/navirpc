@@ -48,34 +48,7 @@ func TestScan_FailedWakeStillVisitsTail(t *testing.T) {
 	}
 }
 
-func TestMissedWake_RecoversSavedPlay(t *testing.T) {
-	h := newOwnerRig(t)
-	full := errors.New("queue full")
-	var queued []string
-	available := false
-	enqueue := func(user string) error {
-		if !available {
-			return full
-		}
-		queued = append(queued, user)
-		return nil
-	}
-	h.report("playing", "one")
-	if err := enqueue("u"); !errors.Is(err, full) || len(queued) != 0 {
-		t.Fatalf("report enqueue: %v err=%v", queued, err)
-	}
-	available = true
-	if _, err := ScanUsers([]string{"u", "u"}, "u", 1, func() bool { return true }, enqueue); err != nil ||
-		!slices.Equal(queued, []string{"u"}) {
-		t.Fatalf("recovery enqueue: %v err=%v", queued, err)
-	}
-	if err := h.owner().Wake(queued[0]); err != nil {
-		t.Fatal(err)
-	}
-	h.show("card-1", "one", "bearer-a")
-}
-
-func TestScan_ClearSurvivesIntentExpiry(t *testing.T) {
+func TestScan_ClearSurvivesMissingIntent(t *testing.T) {
 	h := newOwnerRig(t)
 	h.firstCard()
 	h.now += 1000
@@ -84,7 +57,7 @@ func TestScan_ClearSurvivesIntentExpiry(t *testing.T) {
 	requireSessionError(t, h.owner().Wake("u"), NotSent)
 	h.show("card-1", "one", "bearer-a")
 
-	// by the time the next task runs the intent row is gone, the handle still owes us a clear
+	// force the intent row missing
 	h.now += 61 * 60 * 1000
 	delete(h.store.rows, IntentPrefix+"u")
 	h.remote.outcome = nil

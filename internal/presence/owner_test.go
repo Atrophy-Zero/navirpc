@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -17,9 +18,10 @@ type cardCall struct {
 }
 
 type remoteCards struct {
-	history []cardCall
-	visible map[string]cardCall
-	outcome func(cardCall) (apply bool, err error)
+	history      []cardCall
+	visible      map[string]cardCall
+	outcome      func(cardCall) (apply bool, err error)
+	updateHandle string
 }
 
 func (r *remoteCards) Publish(_ string, d Desired, handle string, creds Creds) (string, error) {
@@ -30,6 +32,10 @@ func (r *remoteCards) Publish(_ string, d Desired, handle string, creds Creds) (
 	c := cardCall{op: op, bearer: creds.Access, handle: handle, card: d.Act}
 	apply, err := r.call(c)
 	if apply {
+		if op == update && r.updateHandle != "" {
+			delete(r.visible, handle)
+			handle = r.updateHandle
+		}
 		r.visible[handle] = c
 	}
 	return handle, err
@@ -191,7 +197,11 @@ func TestOwner_LostCreateHoldsAcrossRestart(t *testing.T) {
 		return true, &SessionError{Op: create, Kind: Uncertain}
 	}
 	first, restarted := h.owner(), h.owner()
-	requireSessionError(t, first.Wake("u"), Uncertain)
+	err := first.Wake("u")
+	requireSessionError(t, err, Uncertain)
+	if !strings.Contains(err.Error(), "held and won't retry") {
+		t.Fatalf("missing initial hold diagnostic: %v", err)
+	}
 	h.remote.outcome = nil
 	h.now += 86_400_000
 	h.report("playing", "two")
@@ -200,7 +210,7 @@ func TestOwner_LostCreateHoldsAcrossRestart(t *testing.T) {
 	}
 	r := savedOwner(t, h.store)
 	h.show("card-1", "one", "bearer-a")
-	if len(h.remote.history) != 1 || r.Active.Pending != create {
+	if len(h.remote.history) != 1 || r.Active.Pending != create || !r.Active.HoldReported {
 		t.Fatal("time or restart let a second create through")
 	}
 }
@@ -239,8 +249,8 @@ func TestOwner_CreateWriteBarriers(t *testing.T) {
 			h.show("card-1", "one", "bearer-a")
 			h.now += 86_400_000
 			h.report("playing", "two")
-			if err := restarted.Wake("u"); err == nil {
-				t.Fatal("missing recovered hold diagnostic")
+			if err := restarted.Wake("u"); err == nil || !strings.Contains(err.Error(), "held and won't retry") {
+				t.Fatalf("missing recovered hold diagnostic: %v", err)
 			}
 			h.wake()
 			if len(h.remote.history) != 1 || r.Active.Pending != create || r.Active.Handle != "" {
@@ -282,6 +292,22 @@ func TestOwner_UnknownUpdateAndDeleteFenceHandle(t *testing.T) {
 				t.Fatal("time or restart let a follow-up run through an uncertain handle")
 			}
 		})
+	}
+}
+
+func TestOwner_ClearsReplacementHandleAfterReload(t *testing.T) {
+	h := newOwnerRig(t)
+	h.firstCard()
+	h.remote.updateHandle = "replacement"
+	h.report("playing", "two")
+	h.wake()
+	h.show("replacement", "two", "bearer-a")
+
+	h.load.Epoch = "two"
+	h.wake()
+	if len(h.remote.history) != 3 || len(h.remote.visible) != 0 ||
+		h.remote.history[2].op != remove || h.remote.history[2].handle != "replacement" {
+		t.Fatal("new owner didn't clear the handle returned by update")
 	}
 }
 
@@ -382,6 +408,61 @@ func TestOwner_RetirementTakesTurnsAcrossRebinds(t *testing.T) {
 	}
 	if !slices.Equal(cleaned, []string{"bearer-a", "bearer-b", "bearer-c"}) {
 		t.Fatalf("cleanup order: %v", cleaned)
+	}
+}
+
+func TestOwner_HeldRetirementDropsLogin(t *testing.T) {
+	for _, stage := range []string{"saved uncertainty", "lost result save"} {
+		t.Run(stage, func(t *testing.T) {
+			h := newOwnerRig(t)
+			h.firstCard()
+			h.bind("b")
+			h.report("playing", "two")
+			h.wake()
+			active := savedOwner(t, h.store).Active.Login
+			h.remote.outcome = func(c cardCall) (bool, error) {
+				return false, &SessionError{Op: c.op, Kind: BearerRejected}
+			}
+			requireSessionError(t, h.owner().Wake("u"), BearerRejected)
+			old := savedOwner(t, h.store).Retiring[0]
+			if old.Pending != "" || old.Login.Refresh != "rotated-a" || len(old.RejectedBearers) != 1 {
+				t.Fatal("definite refusal left no way to retry cleanup")
+			}
+
+			lost := stage == "lost result save"
+			h.remote.outcome = func(c cardCall) (bool, error) {
+				if c.op != remove || c.handle != "card-1" || c.bearer != "bearer-rotated-a" {
+					t.Fatal("cleanup didn't retry with the retired login")
+				}
+				if lost {
+					h.store.failSave = h.store.writes + 1
+				}
+				return false, &SessionError{Op: remove, Kind: Uncertain}
+			}
+			err := h.owner().Wake("u")
+			requireSessionError(t, err, Uncertain)
+			if errors.Is(err, errStore) != lost {
+				t.Fatalf("uncertain delete result save: %v", err)
+			}
+			held := savedOwner(t, h.store).Retiring[0]
+			if (held.Login != (auth.Stored{})) != lost || (len(held.RejectedBearers) != 0) != lost {
+				t.Fatal("delete result didn't scrub the retired login and bearer history atomically")
+			}
+
+			h.now += 21_000
+			err = h.owner().Wake("u")
+			if (err != nil) != lost || (lost && !strings.Contains(err.Error(), "held and won't retry")) {
+				t.Fatalf("recovered hold: %v", err)
+			}
+			r := savedOwner(t, h.store)
+			if len(r.Retiring) != 1 || r.Retiring[0].Revision != old.Revision || r.Retiring[0].Identity != old.Identity ||
+				r.Retiring[0].Handle != "card-1" || r.Retiring[0].Pending != remove ||
+				r.Retiring[0].Login != (auth.Stored{}) || len(r.Retiring[0].RejectedBearers) != 0 ||
+				r.Active.Login != active || len(h.remote.history) != 4 {
+				t.Fatal("recovery lost the fence, kept retired credentials or spent another request")
+			}
+			h.show("card-2", "two", "bearer-b")
+		})
 	}
 }
 
@@ -743,9 +824,24 @@ func TestOwner_FifthAttemptReservedForClear(t *testing.T) {
 	}
 	h.show("card-1", "four", "bearer-a")
 	h.report("paused", "five")
-	h.wake()
-	if len(h.remote.history) != 5 || len(h.remote.visible) != 0 || len(savedOwner(t, h.store).AttemptMs) != 5 {
+	h.remote.outcome = func(c cardCall) (bool, error) {
+		return false, &SessionError{Op: c.op, Kind: NotSent}
+	}
+	requireSessionError(t, h.owner().Wake("u"), NotSent)
+	if len(h.remote.history) != 5 || h.remote.history[4].op != remove {
 		t.Fatal("last bucket slot didn't go to clear")
+	}
+	h.now += 20_000
+	h.remote.outcome = nil
+	h.wake()
+	h.show("card-1", "four", "bearer-a")
+	if len(h.remote.history) != 5 {
+		t.Fatal("clear retried while the bucket was full")
+	}
+	h.now++
+	h.wake()
+	if len(h.remote.history) != 6 || h.remote.history[5].op != remove || len(h.remote.visible) != 0 {
+		t.Fatal("clear didn't retry after the bucket rolled over")
 	}
 }
 

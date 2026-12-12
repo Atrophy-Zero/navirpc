@@ -43,7 +43,6 @@ func ScanUsers(names []string, after string, limit int, withinBudget func() bool
 	return after, errors.Join(errs...)
 }
 
-// check this producer's hint after the intent save, a pending task can start as soon as we look
 func WakeCovered(status string, statusErr error) bool {
 	// the running task could have read playback already
 	return statusErr == nil && status == "pending"

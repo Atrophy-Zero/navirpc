@@ -3,13 +3,13 @@ package presence
 import (
 	"maps"
 	"math"
+	"slices"
 )
 
 type Report struct {
 	Player, TrackID, State string
 	Track                  Track
-	// source unix ms. check for future stamps before the unit conversion
-	// using callback time here buys a queued play another ten minutes
+	// source unix ms. callback time would give a queued play its time in the queue back
 	AtMs       int64
 	PositionMs int64
 	Rate       float64
@@ -21,6 +21,7 @@ type Intent struct {
 	Playing   bool
 	Report    Report
 	Displaced map[string]DisplacedPlay
+	Terminals []terminalWatermark `json:",omitempty"`
 }
 
 type DisplacedPlay struct {
@@ -30,7 +31,12 @@ type DisplacedPlay struct {
 	Ended   bool
 }
 
-// ApplyReport reports whether to save the result. Displaced-player updates leave Seq alone
+type terminalWatermark struct {
+	Player, TrackID string
+	AtMs            int64
+}
+
+// ApplyReport reports whether to save the result. Watermark-only updates leave Seq alone
 func ApplyReport(cur Intent, r Report, epoch string) (Intent, bool) {
 	if epoch == "" || r.Player == "" || r.TrackID == "" || r.AtMs <= 0 {
 		return cur, false
@@ -42,16 +48,15 @@ func ApplyReport(cur Intent, r Report, epoch string) (Intent, bool) {
 	r.Rate = playbackRate(r.Rate)
 	owner := next.Report.Player == r.Player && next.Report.TrackID == r.TrackID
 	old, displaced := next.Displaced[r.Player]
-	if displaced && r.AtMs < old.AtMs {
-		return cur, false
-	}
 	sameDisplacedTrack := displaced && old.TrackID == r.TrackID
 	var displacedUntil int64
 	switch r.State {
 	case "paused", "stopped", "expired":
-		// Navidrome stamps expiry at eviction, which can be well after a device switch
 		if !owner {
-			if !sameDisplacedTrack || (old.Ended && r.AtMs == old.AtMs) {
+			if !sameDisplacedTrack {
+				return next.recordTerminal(r)
+			}
+			if r.AtMs < old.AtMs || (old.Ended && r.AtMs == old.AtMs) {
 				return cur, false
 			}
 			old.AtMs, old.Ended = r.AtMs, true
@@ -59,12 +64,18 @@ func ApplyReport(cur Intent, r Report, epoch string) (Intent, bool) {
 			next.Displaced[r.Player] = old
 			return next, true
 		}
-		if !next.Playing || r.AtMs < next.Report.AtMs {
+		if r.AtMs < next.Report.AtMs || (!next.Playing && r.AtMs == next.Report.AtMs) {
 			return cur, false
 		}
 		next.Playing = false
 	case "starting", "playing":
 		if _, _, _, ok := playClock(r); !ok {
+			return cur, false
+		}
+		if displaced && r.AtMs < old.AtMs {
+			return cur, false
+		}
+		if at := next.terminalIndex(r); at >= 0 && r.AtMs < next.Terminals[at].AtMs {
 			return cur, false
 		}
 		if sameDisplacedTrack && r.State == "playing" && !old.Ended && r.AtMs < old.UntilMs {
@@ -76,7 +87,7 @@ func ApplyReport(cur Intent, r Report, epoch string) (Intent, bool) {
 			next.Displaced[r.Player] = old
 			return next, true
 		}
-		// Navidrome hands us ties a second wide. delivery order is all we've got
+		// delivery order is all we've got
 		if r.AtMs < next.Report.AtMs || (next.Playing && next.Report == r) {
 			return cur, false
 		}
@@ -88,6 +99,10 @@ func ApplyReport(cur Intent, r Report, epoch string) (Intent, bool) {
 		return cur, false
 	}
 
+	// once the owner catches up, its source stamp already rejects these older plays
+	next.Terminals = slices.DeleteFunc(slices.Clone(next.Terminals), func(mark terminalWatermark) bool {
+		return mark.AtMs <= r.AtMs
+	})
 	next.Displaced = maps.Clone(next.Displaced)
 	for player, play := range next.Displaced {
 		if play.UntilMs <= r.AtMs && play.AtMs <= r.AtMs {
@@ -108,8 +123,35 @@ func ApplyReport(cur Intent, r Report, epoch string) (Intent, bool) {
 		}
 	}
 	next.Report = r
-	next.Seq++
+	if next.Playing || cur.Playing {
+		next.Seq++
+	}
 	return next, true
+}
+
+func (i Intent) terminalIndex(r Report) int {
+	return slices.IndexFunc(i.Terminals, func(mark terminalWatermark) bool {
+		return mark.Player == r.Player && mark.TrackID == r.TrackID
+	})
+}
+
+func (i Intent) recordTerminal(r Report) (Intent, bool) {
+	if r.AtMs <= i.Report.AtMs {
+		return i, false
+	}
+	at := i.terminalIndex(r)
+	if at >= 0 && r.AtMs <= i.Terminals[at].AtMs {
+		return i, false
+	}
+	// expiry gets stamped at eviction, so it can be ahead of an unrelated play
+	i.Terminals = slices.Clone(i.Terminals)
+	mark := terminalWatermark{Player: r.Player, TrackID: r.TrackID, AtMs: r.AtMs}
+	if at < 0 {
+		i.Terminals = append(i.Terminals, mark)
+	} else {
+		i.Terminals[at] = mark
+	}
+	return i, true
 }
 
 // PlayingAt checks the source deadline. The caller still has to check the load epoch

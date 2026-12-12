@@ -22,17 +22,6 @@ func Reconcile(cfgSeed, cfgClientID string, cur *Stored) *Stored {
 	return cur
 }
 
-func Adopt(store TokenStore, user, seed, clientID string) error {
-	cur, found, err := store.Load(user)
-	if err != nil {
-		return err
-	}
-	if found && cur.Seed == seed && cur.ClientID == clientID {
-		return nil
-	}
-	return store.Save(user, *Reconcile(seed, clientID, nil))
-}
-
 func HasBearer(access string) bool {
 	return strings.TrimSpace(access) != ""
 }

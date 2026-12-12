@@ -86,7 +86,7 @@ type BindingSession struct {
 
 type OwnerStore interface {
 	LoadOwner(user string) (OwnerRecord, bool, error)
-	// replace the whole record before returning, keeping its pointers would undo the write barrier
+	// save the whole record before returning, keep an alias and the next edit can rewrite saved state for free
 	SaveOwner(user string, record OwnerRecord) error
 	ReadLegacy(key string) ([]byte, bool, error)
 	RemoveLegacy(key string) error
@@ -219,13 +219,26 @@ func validLogin(s auth.Stored) bool {
 }
 
 type legacyPlayback struct {
-	Snapshot
+	Seq            int64
+	PendingClearAt int64
+	LastKind       string
+	LastAct        Activity
 	ArtKey, ArtURL string
+}
+
+type legacyPublication struct {
+	PublishedSeq     int64
+	SessionToken     string
+	LastPublishMs    int64
+	PublishTimes     []int64
+	BackoffUntil     int64
+	RateLimitedUntil int64
+	Fails            int
 }
 
 type legacyRecords struct {
 	play        legacyPlayback
-	pub         PubState
+	pub         legacyPublication
 	login       auth.Stored
 	used        bool
 	hasPlayback bool
@@ -233,11 +246,20 @@ type legacyRecords struct {
 }
 
 func decodeRecord(b []byte, dst any, required ...string) error {
+	return decodeRecordWithMap(b, dst, "", required...)
+}
+
+func decodeRecordWithMap(b []byte, dst any, mapField string, required ...string) error {
 	var fields map[string]json.RawMessage
-	if !utf8.Valid(b) || json.Unmarshal(b, &fields) != nil || fields == nil || !uniqueJSON(json.NewDecoder(bytes.NewReader(b))) {
+	if !utf8.Valid(b) || json.Unmarshal(b, &fields) != nil || fields == nil {
 		return errors.New("invalid kv record")
 	}
 	d := json.NewDecoder(bytes.NewReader(b))
+	d.UseNumber()
+	if !uniqueJSON(d, mapField, false) {
+		return errors.New("invalid kv record")
+	}
+	d = json.NewDecoder(bytes.NewReader(b))
 	d.DisallowUnknownFields()
 	if d.Decode(dst) != nil {
 		return errors.New("invalid kv record")
@@ -251,8 +273,7 @@ func decodeRecord(b []byte, dst any, required ...string) error {
 	return nil
 }
 
-func uniqueJSON(d *json.Decoder) bool {
-	d.UseNumber()
+func uniqueJSON(d *json.Decoder, mapField string, exactKeys bool) bool {
 	token, err := d.Token()
 	if err != nil {
 		return false
@@ -266,16 +287,19 @@ func uniqueJSON(d *json.Decoder) bool {
 			if err != nil || !ok {
 				return false
 			}
-			// encoding/json folds struct keys too, so changing the case can't buy a second vote
-			name = strings.ToUpper(strings.ToLower(name))
-			if seen[name] || !uniqueJSON(d) {
+			mapValue := mapField != "" && name == mapField
+			if !exactKeys {
+				// struct keys get folded by go JSON decoder
+				name = strings.ToUpper(strings.ToLower(name))
+			}
+			if seen[name] || !uniqueJSON(d, "", mapValue) {
 				return false
 			}
 			seen[name] = true
 		}
 	case json.Delim('['):
 		for d.More() {
-			if !uniqueJSON(d) {
+			if !uniqueJSON(d, "", false) {
 				return false
 			}
 		}
@@ -380,10 +404,10 @@ func (old legacyRecords) owner() (OwnerRecord, error) {
 	case !old.used && (hasHandle || hasHistory):
 		// init could have just swapped in a different account's seed, who knows whose card this is
 		hold := BindingSession{Revision: 1, Handle: s.Handle, NeedsClear: hasHandle, Pending: create, HoldReported: true}
-		notice = errors.New("legacy create held without attributable credentials")
+		notice = errors.New("legacy session requests held: no safe Discord account match for prior playback")
 		if hasHandle {
 			hold.Pending = remove
-			notice = errors.New("legacy handle held without attributable credentials")
+			notice = errors.New("legacy cleanup held: no safe Discord account match for saved handle")
 		}
 		r.Retiring = append(r.Retiring, hold)
 		if hasLogin {
@@ -393,7 +417,7 @@ func (old legacyRecords) owner() (OwnerRecord, error) {
 	case !hasHandle && (hasHistory || (old.used && !old.hasPlayback)):
 		s.Pending, s.HoldReported = create, true
 		r.Active = &s
-		notice = errors.New("legacy create may still be live")
+		notice = errors.New("legacy create may have succeeded, session requests for this connection are held and won't retry")
 	default:
 		r.Active = &s
 	}
@@ -437,7 +461,7 @@ func importLegacy(user string, store OwnerStore) (OwnerRecord, error) {
 		}
 		r, notice = old.owner()
 		keys = old.seenKeys
-		// a surviving marker always wins, even if the only thing left looks like a perfectly good token
+		// save the owner first
 		if err := store.SaveOwner(user, r); err != nil {
 			return OwnerRecord{}, fmt.Errorf("save legacy import: %w", err)
 		}

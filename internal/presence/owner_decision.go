@@ -7,6 +7,8 @@ import (
 	"slices"
 )
 
+const seekToleranceMs = 3000
+
 type mutation struct {
 	rev       uint64
 	op        string
@@ -125,7 +127,11 @@ func (r *OwnerRecord) render(m mutation, in ownerInputs, art string, now int64) 
 		return m
 	}
 	s, _ := r.session(m.rev)
-	m.look = decodeLook(in.binding.Config, r.LastGoodLook)
+	look, valid := ParseLook(in.binding.Config)
+	if !valid && r.LastGoodLook != nil {
+		look = *r.LastGoodLook
+	}
+	m.look = look
 	card, _ := MapReport(in.intent.Report, m.look.Prefs())
 	card.LargeImage = art
 	if sameCard(s.RejectedCard, card) ||
@@ -187,7 +193,7 @@ func (r *OwnerRecord) finish(s *BindingSession, work mutation, handle string, er
 	case NotSent, Throttled, BearerRejected, CardRejected:
 		s.Pending, s.HoldReported = "", false
 	default:
-		// don't take another swing at this handle, Discord might still be finishing the first one
+		// dont take another swing at the request, discord might still be finishing the first one
 		s.HoldReported = true
 		return false
 	}

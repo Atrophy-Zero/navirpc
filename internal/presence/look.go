@@ -1,5 +1,7 @@
 package presence
 
+import "encoding/json"
+
 // the config value's json shape, authored on the connect page or hand-written,
 // pointer fields tell an absent key from an explicit blank. absent falls back to
 // the default card, a blank template stays blank so a line can be hidden
@@ -15,6 +17,17 @@ type Look struct {
 	SmallImage        string   `json:"small_image"`
 	SmallText         string   `json:"small_text"`
 	Buttons           []Button `json:"buttons"`
+}
+
+func ParseLook(raw string) (Look, bool) {
+	if raw == "" {
+		return Look{}, true
+	}
+	var look *Look
+	if json.Unmarshal([]byte(raw), &look) != nil || look == nil {
+		return Look{}, false
+	}
+	return *look, true
 }
 
 func (l Look) Prefs() Prefs {

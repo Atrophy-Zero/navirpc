@@ -29,3 +29,14 @@ func TestDefaultProviders_BuildWhole(t *testing.T) {
 		t.Fatalf("caa leads the default chain: %T", ps[0])
 	}
 }
+
+func TestConfiguredPolicy_OnlyAbsentDefaults(t *testing.T) {
+	for _, raw := range []string{"", "[]", "null", `["itunes",false]`, `["unknown"]`} {
+		if got := ConfiguredPolicy(raw, true); got != "" {
+			t.Fatalf("disabled art config %q: %q", raw, got)
+		}
+	}
+	if got := ConfiguredPolicy("", false); got != "coverartarchive,itunes" {
+		t.Fatalf("absent art config: %q", got)
+	}
+}

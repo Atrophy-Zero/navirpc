@@ -25,7 +25,8 @@ func TestOwnerReport_DisplacedPlayerCannotClear(t *testing.T) {
 		progress.Displaced["laptop"].UntilMs != 370_000 {
 		t.Fatalf("displaced progress: %+v", progress)
 	}
-	if next, changed := ApplyReport(progress, ownerReport("phone", "a", "expired", 103_000), reportEpoch); changed {
+	if next, changed := ApplyReport(progress, ownerReport("phone", "a", "expired", 103_000), reportEpoch); !changed ||
+		next.Report != progress.Report || next.Seq != progress.Seq || !next.Playing {
 		t.Fatalf("stale track cleared: %+v", next)
 	}
 	next, changed := ApplyReport(progress, ownerReport("laptop", "a", "stopped", 104_000), reportEpoch)
@@ -133,6 +134,34 @@ func TestOwnerReport_OrdersBySourceThenDelivery(t *testing.T) {
 	}
 	if next, changed := ApplyReport(progress, r, reportEpoch); changed || next.Seq != progress.Seq {
 		t.Fatalf("redelivery: %+v", next)
+	}
+	stopped, changed := ApplyReport(progress, ownerReport("laptop", "b", "stopped", 101_000), reportEpoch)
+	if !changed || stopped.Playing || stopped.Seq != progress.Seq+1 {
+		t.Fatalf("same second stop: %+v", stopped)
+	}
+	if next, changed := ApplyReport(stopped, r, reportEpoch); !changed || !next.Playing || next.Seq != stopped.Seq+1 {
+		t.Fatalf("same second resume: %+v", next)
+	}
+}
+
+func TestOwnerReport_PrunesObsoleteTerminals(t *testing.T) {
+	i, _ := ApplyReport(Intent{}, ownerReport("phone", "a", "stopped", 103_000), reportEpoch)
+	i, _ = ApplyReport(i, ownerReport("phone", "a", "stopped", 104_000), reportEpoch)
+	i, _ = ApplyReport(i, ownerReport("phone", "b", "paused", 105_000), reportEpoch)
+	if len(i.Terminals) != 2 {
+		t.Fatalf("terminal watermarks: %v", i.Terminals)
+	}
+	i, _ = ApplyReport(i, ownerReport("laptop", "c", "playing", 104_000), reportEpoch)
+	if len(i.Terminals) != 1 || i.Report.Player != "laptop" {
+		t.Fatalf("pruned watermarks: %+v", i)
+	}
+	older := ownerReport("phone", "b", "playing", 104_000)
+	if _, changed := ApplyReport(i, older, reportEpoch); changed {
+		t.Fatal("play slipped past its pause during prune")
+	}
+	older.AtMs = 105_000
+	if next, changed := ApplyReport(i, older, reportEpoch); !changed || next.Report != older {
+		t.Fatal("same-second play couldn't resume after pause")
 	}
 }
 

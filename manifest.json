@@ -8,7 +8,8 @@
     "users": { "reason": "To set presence on behalf of Navidrome users" },
     "http": { "reason": "To set presence and refresh tokens with Discord, and look up album art", "requiredHosts": ["discord.com", "itunes.apple.com"] },
     "kvstore": { "reason": "To persist each user's Discord token and session" },
-    "scheduler": { "reason": "To keep the presence session alive on long tracks" }
+    "scheduler": { "reason": "To retry missed presence updates and clear expired playback" },
+    "taskqueue": { "reason": "To process presence updates in order without blocking playback reports", "maxConcurrency": 4 }
   },
   "config": {
     "schema": {
