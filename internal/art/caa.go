@@ -37,7 +37,7 @@ func prepareCAA(m Meta, _ CatalogInputs) CatalogRequest {
 			if u, ok := cardurl.ParseReference(where); ok &&
 				(u.Scheme == "" || u.Scheme == "http" || u.Scheme == "https") &&
 				(u.Hostname() != "" || !u.IsAbs() && !strings.HasPrefix(where, "//") && u.Path != "") {
-				// the redirect is evidence for the front route, leave the actual fetch to Discord
+				// discord gets the original front url, no need to chase the redirect ourselves
 				return Result{State: Hit, URL: endpoint}
 			}
 		case http.StatusOK:

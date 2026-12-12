@@ -31,7 +31,7 @@
         "art_providers": {
           "type": "array",
           "title": "Album art providers",
-          "description": "Ordered cover sources for the whole instance. Remove a source to disable it, reorder for priority, or leave the list empty to skip cover lookups.",
+          "description": "Ordered cover sources for the whole instance. Sources higher in the list take priority. Remove a source to disable it or leave the list empty to skip cover lookups.",
           "items": { "type": "string", "enum": ["coverartarchive", "itunes"] },
           "default": ["coverartarchive", "itunes"]
         }

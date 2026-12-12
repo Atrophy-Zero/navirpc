@@ -21,9 +21,9 @@ func fetchArt(method, endpoint string) (art.Reply, error) {
 	if err != nil {
 		return art.Reply{}, errors.New("catalog request failed")
 	}
-	// the host already buffered this, dont hand a 10 MiB reply to the catalog decoder
+	// the host already buffered this, drop the body but keep the backoff
 	if len(resp.Body) > 256<<10 {
-		return art.Reply{}, errors.New("catalog response too large")
+		resp.Body = nil
 	}
 	headers := make(map[string]string, len(resp.Headers))
 	for name, value := range resp.Headers {
