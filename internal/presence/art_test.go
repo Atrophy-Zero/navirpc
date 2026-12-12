@@ -92,7 +92,7 @@ func TestCutover_ArtAdoptionAndMissedWake(t *testing.T) {
 	first := h.artwork("card-1", "one", testLogo)
 	intent := bytes.Clone(h.store.rows[IntentPrefix+"u"])
 
-	h.must(h.step()) // startup scan recovers the lookup after adoption
+	h.must(h.step()) // startup scan can finally queue art now that the publisher has a binding
 	h.nextOn(artQueue, "u")
 	h.refuse = "u"
 	if err := h.step(); err == nil || calls != 1 || h.store.rows[catalogKey] == nil {
@@ -219,6 +219,134 @@ func TestCutover_ArtPolicyChangesAtReservation(t *testing.T) {
 	o := h.ownerRecord().Active
 	if len(h.remote.history) != 3 || o.Pending != "" || o.Revision != 1 || o.LastCard.LargeImage != testLogo || h.renewals != 1 {
 		t.Fatal("policy edit at reservation leaked the old cover or changed the binding")
+	}
+}
+
+func TestCutover_ProgressKeepsLookupForSameRequest(t *testing.T) {
+	h := newCutover(t)
+	h.art = ArtSettings{Policy: ArtPolicy{Providers: []string{"itunes"}}, Fallback: testLogo}
+	requests := 0
+	h.ArtFetch = func(string, string) (art.Reply, error) {
+		requests++
+		if requests == 1 {
+			r := releaseReport("playing", "one")
+			r.Track.Artist = "New track artist"
+			h.must(h.PlaybackReport("u", h.now.Unix(), r))
+		}
+		return searchReply(), nil
+	}
+	h.must(h.Start())
+	h.drain()
+	h.advance(1)
+	h.release("u", "starting", "one")
+	h.must(h.step())
+	h.artwork("card-1", "one", testLogo)
+	h.drain()
+	h.tick()
+	h.artwork("card-1", "one", testCover)
+	if i := h.intentRecord(); requests != 1 || len(h.remote.history) != 2 || i.Seq != 2 || i.PlaySeq != 1 {
+		t.Fatalf("continued play: lookups=%d publishes=%d seq=%d play=%d", requests, len(h.remote.history), i.Seq, i.PlaySeq)
+	}
+}
+
+func TestCutover_ChangedRequestDropsLateCover(t *testing.T) {
+	h := newCutover(t)
+	h.art = ArtSettings{Policy: ArtPolicy{Providers: []string{"itunes"}}, Fallback: testLogo}
+	h.ArtFetch = func(string, string) (art.Reply, error) {
+		r := releaseReport("playing", "one")
+		r.Track.AlbumArtist = "Other album artist"
+		h.must(h.PlaybackReport("u", h.now.Unix(), r))
+		return searchReply(), nil
+	}
+	h.must(h.Start())
+	h.drain()
+	h.advance(1)
+	h.release("u", "starting", "one")
+	h.must(h.step())
+	h.must(h.step())
+	if i := h.intentRecord(); i.Seq != 2 || i.PlaySeq != 1 || h.store.rows[artPrefix+"u"] != nil || h.store.rows["v2:w:a:u"] != nil {
+		t.Fatal("late result crossed a request change")
+	}
+	h.artwork("card-1", "one", testLogo)
+}
+
+func TestCutover_ResumeIgnoresMemoFromInterruptedSave(t *testing.T) {
+	h := newCutover(t)
+	h.art = ArtSettings{Policy: ArtPolicy{Providers: []string{"itunes"}}, Fallback: testLogo}
+	requests := 0
+	h.ArtFetch = func(string, string) (art.Reply, error) {
+		requests++
+		return searchReply(), nil
+	}
+	h.store.beforeArtSave = func() {
+		h.store.beforeArtSave = nil
+		h.advance(1)
+		h.release("u", "paused", "one")
+		h.nextOn(publishLane("u"), "u")
+		h.must(h.step())
+		if len(h.remote.visible) != 0 {
+			t.Fatal("pause left a visible card")
+		}
+		h.advance(1)
+		h.release("u", "playing", "one")
+	}
+	h.must(h.Start())
+	h.drain()
+	h.advance(1)
+	h.release("u", "playing", "one")
+	h.must(h.step())
+	h.must(h.step())
+	m, err := (runtimeStore{h.KV}).art("u")
+	if err != nil || m.For.PlaySeq != 1 || h.intentRecord().PlaySeq != 3 || h.store.rows["v2:w:a:u"] != nil {
+		t.Fatalf("interrupted save: memo play=%d current=%d err=%v", m.For.PlaySeq, h.intentRecord().PlaySeq, err)
+	}
+	h.nextOn(publishLane("u"), "u")
+	h.must(h.step())
+	h.artwork("card-3", "one", testLogo)
+	h.drain()
+	h.artwork("card-3", "one", testCover)
+	if requests != 2 || h.ownerRecord().Active.Revision != 1 || h.renewals != 1 {
+		t.Fatalf("resumed play: lookups=%d renewals=%d", requests, h.renewals)
+	}
+}
+
+func TestCutover_SharingRevokedDuringLookup(t *testing.T) {
+	h := newCutover(t)
+	h.art = ArtSettings{Policy: ArtPolicy{Providers: []string{caaRoute}, ShareCAA: true}, Fallback: testLogo}
+	h.ArtFetch = func(method, url string) (art.Reply, error) {
+		h.art.Policy.ShareCAA = false
+		return frontReply(method, url)
+	}
+	h.must(h.Start())
+	h.drain()
+	h.advance(1)
+	h.release("u", "playing", "one")
+	h.drain()
+	h.artwork("card-1", "one", testLogo)
+	if h.store.rows[catalogKey] != nil || h.store.rows[artPrefix+"u"] != nil || len(h.remote.history) != 1 {
+		t.Fatal("cover crossed the changed sharing policy")
+	}
+}
+
+func TestCutover_RebindIgnoresSavedCover(t *testing.T) {
+	h := newCutover(t)
+	h.art = ArtSettings{Policy: ArtPolicy{Providers: []string{"itunes"}}, Fallback: testLogo}
+	h.ArtFetch = func(string, string) (art.Reply, error) { return searchReply(), nil }
+	h.must(h.Start())
+	h.drain()
+	h.advance(1)
+	h.release("u", "playing", "one")
+	h.drain()
+	h.artwork("card-1", "one", testCover)
+	memo := bytes.Clone(h.store.rows[artPrefix+"u"])
+	h.ReadBindings = func() (auth.Bindings, error) {
+		return auth.ParseBindings(`[{"username":"u","token":"replacement"}]`, "app"), nil
+	}
+	h.must(h.Execute(publishLane("u"), []byte("u")))
+	o := h.ownerRecord().Active
+	h.artwork(o.Handle, "one", testLogo)
+	if o.Revision != 2 || h.intentRecord().PlaySeq != 1 || len(memo) == 0 || !bytes.Equal(memo, h.store.rows[artPrefix+"u"]) {
+		t.Fatal("rebind lost its revision fence or changed playback")
 	}
 }
 

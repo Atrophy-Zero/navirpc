@@ -45,6 +45,13 @@ type CatalogSlot struct {
 	native  string
 }
 
+func (s CatalogSlot) Key() string {
+	if s.native != "" {
+		return s.native
+	}
+	return s.Request.key
+}
+
 type CatalogPlan struct {
 	Image        string
 	ImageIndex   int
@@ -59,9 +66,9 @@ func (c CatalogCache) Plan(slots []CatalogSlot, nowMs int64, fallback string) Ca
 	p := CatalogPlan{Image: fallback, ImageIndex: -1, LookupIndex: -1}
 	for i, slot := range slots {
 		req := slot.Request
-		key, validImage := req.key, catalogImage
+		key, validImage := slot.Key(), catalogImage
 		if slot.native != "" {
-			key, validImage = slot.native, httpsImage
+			validImage = httpsImage
 		}
 		if key == "" {
 			continue

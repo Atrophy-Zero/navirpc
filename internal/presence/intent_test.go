@@ -126,7 +126,7 @@ func TestOwnerReport_OrdersBySourceThenDelivery(t *testing.T) {
 	}
 	r.AtMs, r.PositionMs = 101_000, 61_000
 	progress, changed := ApplyReport(seek, r, reportEpoch)
-	if !changed || progress.Report != r || progress.Seq != seek.Seq+1 {
+	if !changed || progress.Report != r || progress.Seq != seek.Seq+1 || seek.PlaySeq != 2 || progress.PlaySeq != 2 {
 		t.Fatalf("progress: %+v", progress)
 	}
 	if next, changed := ApplyReport(progress, seek.Report, reportEpoch); changed {
@@ -139,8 +139,18 @@ func TestOwnerReport_OrdersBySourceThenDelivery(t *testing.T) {
 	if !changed || stopped.Playing || stopped.Seq != progress.Seq+1 {
 		t.Fatalf("same second stop: %+v", stopped)
 	}
-	if next, changed := ApplyReport(stopped, r, reportEpoch); !changed || !next.Playing || next.Seq != stopped.Seq+1 {
+	if next, changed := ApplyReport(stopped, r, reportEpoch); !changed || !next.Playing || next.Seq != stopped.Seq+1 || next.PlaySeq != 6 {
 		t.Fatalf("same second resume: %+v", next)
+	}
+}
+
+func TestOwnerReport_SameTrackAfterExpiryStartsNewPlay(t *testing.T) {
+	r := ownerReport("phone", "a", "playing", 100_000)
+	cur, _ := ApplyReport(Intent{}, r, reportEpoch)
+	r.AtMs = 370_000
+	next, accepted := ApplyReport(cur, r, reportEpoch)
+	if !accepted || cur.PlaySeq != 1 || next.PlaySeq != 2 {
+		t.Fatalf("restart at deadline: accepted=%v play=%d next=%d", accepted, cur.PlaySeq, next.PlaySeq)
 	}
 }
 

@@ -14,11 +14,12 @@ import (
 )
 
 type cutoverKV struct {
-	rows       map[string]json.RawMessage
-	failGet    string
-	failSet    string
-	failDelete string
-	artTTL     int64
+	rows          map[string]json.RawMessage
+	failGet       string
+	failSet       string
+	failDelete    string
+	artTTL        int64
+	beforeArtSave func()
 }
 
 func (s *cutoverKV) Get(key string) ([]byte, bool, error) {
@@ -38,6 +39,9 @@ func (s *cutoverKV) Set(key string, b []byte) error {
 }
 
 func (s *cutoverKV) SetWithTTL(key string, b []byte, seconds int64) error {
+	if s.beforeArtSave != nil {
+		s.beforeArtSave()
+	}
 	s.artTTL = seconds
 	return s.Set(key, b)
 }

@@ -95,7 +95,7 @@ func (r Runtime) wake(epoch, key, queue, payload string) error {
 func (r Runtime) wakeReportArt(user, epoch string, i Intent) error {
 	c := r.artConfig()
 	p := c.play(i, epoch, 0, r.Now().UnixMilli())
-	if p.seq == 0 {
+	if p.stamp.PlaySeq == 0 {
 		return nil
 	}
 	rec, _, err := (runtimeStore{r.KV}).LoadOwner(user)
@@ -109,7 +109,7 @@ func (r Runtime) wakeReportArt(user, epoch string, i Intent) error {
 }
 
 func (r Runtime) wakeArt(user, epoch, producer string, c artConfig, p artPlay) error {
-	if p.seq == 0 {
+	if p.stamp.PlaySeq == 0 {
 		return nil
 	}
 	_, _, plan, err := r.planArt(user, c, p)

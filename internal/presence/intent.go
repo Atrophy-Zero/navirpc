@@ -18,6 +18,7 @@ type Report struct {
 type Intent struct {
 	Epoch     string
 	Seq       uint64
+	PlaySeq   uint64 `json:",omitzero"` // B rows dont have one until the next accepted play
 	Playing   bool
 	Report    Report
 	Displaced map[string]DisplacedPlay
@@ -50,6 +51,7 @@ func ApplyReport(cur Intent, r Report, epoch string) (Intent, bool) {
 	old, displaced := next.Displaced[r.Player]
 	sameDisplacedTrack := displaced && old.TrackID == r.TrackID
 	var displacedUntil int64
+	var newPlay bool
 	switch r.State {
 	case "paused", "stopped", "expired":
 		if !owner {
@@ -94,6 +96,7 @@ func ApplyReport(cur Intent, r Report, epoch string) (Intent, bool) {
 		if next.Playing && next.Report.Player != r.Player {
 			_, _, displacedUntil, _ = playClock(next.Report)
 		}
+		newPlay = next.PlaySeq == 0 || !owner || !next.PlayingAt(r.AtMs)
 		next.Playing = true
 	default:
 		return cur, false
@@ -125,6 +128,9 @@ func ApplyReport(cur Intent, r Report, epoch string) (Intent, bool) {
 	next.Report = r
 	if next.Playing || cur.Playing {
 		next.Seq++
+	}
+	if newPlay {
+		next.PlaySeq = next.Seq
 	}
 	return next, true
 }

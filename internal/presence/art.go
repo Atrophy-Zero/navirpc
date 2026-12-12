@@ -73,7 +73,7 @@ func (r Runtime) artConfig() artConfig {
 
 type artStamp struct {
 	Epoch, Player, TrackID, Policy string
-	Revision                       uint64
+	Revision, PlaySeq              uint64
 }
 
 type artMemo struct {
@@ -84,13 +84,12 @@ type artMemo struct {
 
 type artPlay struct {
 	stamp artStamp
-	seq   uint64
 	meta  art.Meta
 	until int64
 }
 
 func (c artConfig) play(i Intent, epoch string, rev uint64, now int64) artPlay {
-	if c.policyID == "" || i.Epoch != epoch || !i.Playing || i.Report.AtMs > now {
+	if c.policyID == "" || i.Epoch != epoch || i.PlaySeq == 0 || !i.Playing || i.Report.AtMs > now {
 		return artPlay{}
 	}
 	_, _, until, ok := playClock(i.Report)
@@ -99,8 +98,7 @@ func (c artConfig) play(i Intent, epoch string, rev uint64, now int64) artPlay {
 	}
 	t := i.Report.Track
 	return artPlay{
-		stamp: artStamp{Epoch: epoch, Player: i.Report.Player, TrackID: i.Report.TrackID, Policy: c.policyID, Revision: rev},
-		seq:   i.Seq,
+		stamp: artStamp{Epoch: epoch, Player: i.Report.Player, TrackID: i.Report.TrackID, Policy: c.policyID, Revision: rev, PlaySeq: i.PlaySeq},
 		meta:  art.Meta{TrackID: i.Report.TrackID, RGID: t.RGID, AlbumID: t.AlbumID, Artist: t.Artist, AlbumArtist: t.AlbumArtist, Album: t.Album},
 		until: until,
 	}
@@ -113,13 +111,27 @@ func (c artConfig) shares(name string) bool {
 func (c artConfig) slots(p artPlay, m artMemo, catalog bool) []art.CatalogSlot {
 	slots := make([]art.CatalogSlot, len(c.Policy.Providers))
 	for i, name := range c.Policy.Providers {
-		if name == art.NativeProvider {
-			slots[i] = c.native.Slot(p.meta, m.Evidence[name])
-		} else if catalog {
-			slots[i] = art.CatalogSlot{Request: art.PrepareCatalog(name, p.meta, c.Catalog), Current: m.Evidence[name], Share: c.shares(name)}
-		}
+		slots[i] = c.slot(name, p.meta, m.Evidence[name], catalog)
 	}
 	return slots
+}
+
+func (c artConfig) slot(name string, meta art.Meta, current art.CatalogEvidence, catalog bool) art.CatalogSlot {
+	switch {
+	case name == art.NativeProvider:
+		return c.native.Slot(meta, current)
+	case catalog:
+		return art.CatalogSlot{Request: art.PrepareCatalog(name, meta, c.Catalog), Current: current, Share: c.shares(name)}
+	default:
+		return art.CatalogSlot{}
+	}
+}
+
+func (m artMemo) forPlay(p artPlay, now int64) artMemo {
+	if m.For != p.stamp || now >= m.UntilMs {
+		return artMemo{For: p.stamp}
+	}
+	return m
 }
 
 type artGuard struct{ policy, fallback string }
@@ -136,7 +148,7 @@ func (r Runtime) selectArt(user, epoch string, i Intent, rev uint64) (artSelecti
 	c := r.artConfig()
 	selected := artSelection{image: c.Fallback, guard: c.guard()}
 	p := c.play(i, epoch, rev, r.Now().UnixMilli())
-	if p.seq == 0 {
+	if p.stamp.PlaySeq == 0 {
 		return selected, nil
 	}
 	_, memo, plan, err := r.planArt(user, c, p)
@@ -163,9 +175,7 @@ func (r Runtime) planArt(user string, c artConfig, p artPlay) (art.CatalogCache,
 		}
 	}
 	now := r.Now().UnixMilli()
-	if memo.For != p.stamp || now >= memo.UntilMs {
-		memo = artMemo{For: p.stamp}
-	}
+	memo = memo.forPlay(p, now)
 	return cache, memo, cache.Plan(c.slots(p, memo, r.ArtFetch != nil), now, c.Fallback), nil
 }
 
@@ -188,7 +198,7 @@ func (r Runtime) liveArt(user, epoch string) (artConfig, artPlay, error) {
 
 func (r Runtime) runArt(user, epoch string) error {
 	c, play, err := r.liveArt(user, epoch)
-	if err != nil || play.seq == 0 {
+	if err != nil || play.stamp.PlaySeq == 0 {
 		return err
 	}
 	cache, memo, before, err := r.planArt(user, c, play)
@@ -197,16 +207,14 @@ func (r Runtime) runArt(user, epoch string) error {
 	}
 	// KV read can stall too, check the play again before sending anything
 	c, live, err := r.liveArt(user, epoch)
-	if err != nil || live.stamp != play.stamp || live.seq != play.seq {
+	if err != nil || live.stamp != play.stamp {
 		return err
 	}
 	now := r.Now().UnixMilli()
 	if now >= live.until {
 		return nil
 	}
-	if now >= memo.UntilMs {
-		memo.Evidence = nil
-	}
+	memo = memo.forPlay(live, now)
 	slots := c.slots(live, memo, r.ArtFetch != nil)
 	before = cache.Plan(slots, now, c.Fallback)
 	if before.LookupIndex < 0 {
@@ -219,14 +227,15 @@ func (r Runtime) runArt(user, epoch string) error {
 		return err
 	}
 	// the listener memo and wake can't survive a skip
-	c, live, err = r.liveArt(user, epoch)
-	if err != nil || live.stamp != play.stamp || live.seq != play.seq {
+	c, live, err = r.liveArtRequest(user, play.stamp, name, slot.Key())
+	if err != nil || live.stamp.PlaySeq == 0 {
 		return err
 	}
 	now = r.Now().UnixMilli()
 	if now >= live.until {
 		return nil
 	}
+	memo = memo.forPlay(live, now)
 	if !shared && observed.Key != "" {
 		if memo.Evidence == nil {
 			memo.Evidence = make(map[string]art.CatalogEvidence)
@@ -237,12 +246,16 @@ func (r Runtime) runArt(user, epoch string) error {
 		if err := (runtimeStore{r.KV}).saveArt(user, memo, ttl); err != nil {
 			return fmt.Errorf("save listener artwork: %w", err)
 		}
-		c, live, err = r.liveArt(user, epoch)
-		if err != nil || live.stamp != play.stamp || live.seq != play.seq {
+		c, live, err = r.liveArtRequest(user, play.stamp, name, slot.Key())
+		if err != nil || live.stamp.PlaySeq == 0 {
 			return err
 		}
 		now = r.Now().UnixMilli()
 	}
+	if now >= live.until {
+		return nil
+	}
+	memo = memo.forPlay(live, now)
 	after := cache.Plan(c.slots(live, memo, r.ArtFetch != nil), now, c.Fallback)
 	var wakeErr error
 	if before.Image != after.Image {
@@ -252,6 +265,14 @@ func (r Runtime) runArt(user, epoch string) error {
 		return errors.Join(wakeErr, r.wake(epoch, "v3:w:art:"+user, artQueue, user))
 	}
 	return wakeErr
+}
+
+func (r Runtime) liveArtRequest(user string, stamp artStamp, name, key string) (artConfig, artPlay, error) {
+	c, play, err := r.liveArt(user, stamp.Epoch)
+	if err != nil || play.stamp != stamp || c.slot(name, play.meta, art.CatalogEvidence{}, r.ArtFetch != nil).Key() != key {
+		return artConfig{}, artPlay{}, err
+	}
+	return c, play, nil
 }
 
 func (r Runtime) resolveArt(epoch string, c artConfig, p artPlay, name string, slot art.CatalogSlot, cache *art.CatalogCache) (art.CatalogEvidence, bool, error) {

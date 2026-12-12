@@ -69,7 +69,7 @@ func (o *Owner) inputs(user string) ownerInputs {
 }
 
 func validIntent(i Intent) bool {
-	if i.Epoch == "" {
+	if i.Epoch == "" || i.PlaySeq > i.Seq {
 		return false
 	}
 	for _, mark := range i.Terminals {
