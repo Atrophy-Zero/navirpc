@@ -209,30 +209,26 @@ func TestNative_RequiresPermissionAndEvidence(t *testing.T) {
 	const ref = "https://music.test/cover?sig=synthetic"
 	calls := 0
 	evidence := NativeReference{URL: ref}
-	p := Native{Sign: func(id string) (NativeReference, error) {
+	p := Native{Read: func(user, id string) (NativeReference, error) {
 		calls++
-		if id != "native-track" {
-			t.Fatalf("signed wrong ID: %q", id)
+		if user != "listener" || id != "native-track" {
+			t.Fatalf("native lookup: user=%q id=%q", user, id)
 		}
 		return evidence, nil
 	}}
-	if got := p.Resolve(track); got.State != Unavailable || calls != 0 {
+	if got := p.Resolve("listener", track); got.State != Unavailable || calls != 0 {
 		t.Fatalf("native picked with no permission: %d, %+v", calls, got)
 	}
 	p.Allowed = true
-	if got := p.Resolve(track); got != (Result{State: Temporary}) {
+	if got := p.Resolve("listener", track); got != (Result{State: Temporary}) {
 		t.Fatalf("signer success passed as evidence: %+v", got)
 	}
 	evidence.Cover = CoverPresent
-	if got := p.Resolve(track); got != (Result{State: Temporary}) {
-		t.Fatalf("unqualified delivery passed as evidence: %+v", got)
-	}
-	evidence.Reachable = true
-	if got := p.Resolve(track); got != (Result{State: Hit, URL: ref}) {
+	if got := p.Resolve("listener", track); got != (Result{State: Hit, URL: ref}) {
 		t.Fatalf("qualified native reference: %+v", got)
 	}
 	evidence.Cover = CoverAbsent
-	if got := p.Resolve(track); got != (Result{State: Miss}) {
+	if got := p.Resolve("listener", track); got != (Result{State: Miss}) {
 		t.Fatalf("no-cover reply: %+v", got)
 	}
 }

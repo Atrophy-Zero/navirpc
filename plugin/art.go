@@ -13,9 +13,13 @@ import (
 )
 
 func fetchArt(method, endpoint string) (art.Reply, error) {
+	userAgent := discord.UserAgent
+	if strings.HasPrefix(endpoint, "https://musicbrainz.org/") {
+		userAgent = "navirpc/0.0.1 ( https://github.com/Atrophy-Zero )"
+	}
 	resp, err := host.HTTPSend(host.HTTPRequest{
 		Method: method, URL: endpoint, NoFollowRedirects: true, TimeoutMs: 5000,
-		Headers: map[string]string{"User-Agent": discord.UserAgent},
+		Headers: map[string]string{"User-Agent": userAgent},
 	})
 	at := time.Now()
 	if err != nil {

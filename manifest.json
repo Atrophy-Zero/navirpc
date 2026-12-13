@@ -6,7 +6,9 @@
   "description": "Discord rich presence from Navidrome",
   "permissions": {
     "users": { "reason": "To set presence on behalf of Navidrome users" },
-    "http": { "reason": "To set presence and refresh tokens with Discord, and look up album art", "requiredHosts": ["discord.com", "coverartarchive.org", "itunes.apple.com"] },
+    "http": { "reason": "To set presence and refresh tokens with Discord, and look up album art", "requiredHosts": ["discord.com", "coverartarchive.org", "itunes.apple.com", "ws.audioscrobbler.com", "www.theaudiodb.com", "musicbrainz.org"] },
+    "artwork": { "reason": "To sign links for Navidrome covers when selected as an artwork provider. These links do not expire when playback ends." },
+    "subsonicapi": { "reason": "To check whether the current track or album has cover art" },
     "kvstore": { "reason": "To persist each user's Discord token and session" },
     "scheduler": { "reason": "To retry missed presence updates and clear expired playback" },
     "taskqueue": { "reason": "To process presence updates in order without blocking playback reports", "maxConcurrency": 4 }
@@ -31,14 +33,30 @@
         "art_providers": {
           "type": "array",
           "title": "Album art providers",
-          "description": "Ordered cover sources for the whole instance. Sources higher in the list take priority. Remove a source to disable it or leave the list empty to skip cover lookups.",
-          "items": { "type": "string", "enum": ["coverartarchive", "itunes"] },
+          "description": "Sources higher in the list take priority. Leave the list empty to skip cover lookups. Navidrome artwork needs a public HTTPS instance address that Discord can reach. Set Navidrome's ShareURL if you serve artwork at a different address.",
+          "items": { "type": "string", "enum": ["coverartarchive", "itunes", "lastfm", "theaudiodb", "navidrome"] },
           "default": ["coverartarchive", "itunes"]
         },
         "itunes_storefront": {
           "type": "string",
           "title": "iTunes storefront",
           "description": "Two-letter storefront code for iTunes cover searches, such as GB or US. Leave blank to use the iTunes default."
+        },
+        "lastfm_api_key": {
+          "type": "string",
+          "title": "Last.fm API key",
+          "description": "Required only when Last.fm is selected. Turn off Navidrome's HTTP trace logging to keep the key out of its logs."
+        },
+        "audio_db_api_key": {
+          "type": "string",
+          "title": "TheAudioDB API key",
+          "description": "Leave blank to use TheAudioDB's free tier. A custom key can appear in Navidrome's HTTP trace logs."
+        },
+        "caa_find_untagged": {
+          "type": "boolean",
+          "title": "Find covers without a release-group ID",
+          "description": "When Cover Art Archive is selected and an album has no valid release-group ID, send its artist and album title to MusicBrainz. This does not change your tags.",
+          "default": false
         }
       }
     }

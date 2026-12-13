@@ -61,24 +61,34 @@ func runtime() presence.Runtime {
 func readArtSettings() (presence.ArtSettings, error) {
 	policy, err := readArtPolicy()
 	storefront, _ := host.ConfigGet("itunes_storefront")
+	lastFMKey, _ := host.ConfigGet("lastfm_api_key")
+	audioDBKey, _ := host.ConfigGet("audio_db_api_key")
+	findUntagged, _ := host.ConfigGet("caa_find_untagged")
+	native := art.NavidromeArt{Call: host.SubsonicAPICall, TrackURL: host.ArtworkGetTrackUrl, AlbumURL: host.ArtworkGetAlbumUrl}
 	return presence.ArtSettings{
-		Policy: policy, Fallback: fallbackImage, Catalog: art.CatalogInputs{ITunesStorefront: storefront},
+		Policy: policy, Fallback: fallbackImage,
+		Catalog: art.CatalogInputs{
+			ITunesStorefront: storefront, LastFMKey: strings.TrimSpace(lastFMKey),
+			AudioDBKey: audioDBKey, CAAFindUntagged: findUntagged == "true",
+		},
+		ReadNative: native.Read, NativeRevision: "resolved-cover",
 	}, err
 }
 
 func readArtPolicy() (presence.ArtPolicy, error) {
-	supported := []string{"coverartarchive", "itunes"}
 	raw, present := host.ConfigGet("art_providers")
-	names, err := art.ParseProviders(raw, present, supported)
+	names, err := art.ParseProviders(raw, present, []string{"coverartarchive", "itunes"})
 	if err != nil {
 		return presence.ArtPolicy{}, err
 	}
 	for _, name := range names {
-		if !slices.Contains(supported, name) {
+		switch name {
+		case "coverartarchive", "itunes", "lastfm", art.AudioDBProvider, art.NativeProvider:
+		default:
 			return presence.ArtPolicy{}, errors.New("unsupported artwork provider")
 		}
 	}
-	return presence.ArtPolicy{Providers: names, SharePublic: true}, nil
+	return presence.ArtPolicy{Providers: names, SharePublic: true, AllowNative: slices.Contains(names, art.NativeProvider)}, nil
 }
 
 func configuredBindings() auth.Bindings {

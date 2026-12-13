@@ -977,12 +977,12 @@ func TestCutover_NativeArtStaysBehindPermission(t *testing.T) {
 	h.art = ArtSettings{Policy: ArtPolicy{Providers: []string{art.NativeProvider}, SharePublic: true}, Fallback: testLogo, NativeRevision: "fixture-grant"}
 	signs := 0
 	const signed = "https://images.test/cover?sig=fixture"
-	h.art.SignNative = func(id string) (art.NativeReference, error) {
+	h.art.ReadNative = func(user, id string) (art.NativeReference, error) {
 		signs++
-		if id != "one" {
-			return art.NativeReference{}, errors.New("incorrect native track id")
+		if user != "u" || id != "one" {
+			return art.NativeReference{}, errors.New("incorrect native art lookup")
 		}
-		return art.NativeReference{URL: signed, Cover: art.CoverPresent, Reachable: true}, nil
+		return art.NativeReference{URL: signed, Cover: art.CoverPresent}, nil
 	}
 	h.must(h.Start())
 	h.drain()
@@ -996,7 +996,41 @@ func TestCutover_NativeArtStaysBehindPermission(t *testing.T) {
 	h.art.Policy.AllowNative = true
 	h.tick()
 	h.artwork("card-1", "one", signed)
+	h.advance(1)
+	h.release("u", "playing", "one")
+	h.tick()
 	if signs != 1 || h.store.rows[catalogKey] != nil || h.ownerRecord().Active.LastCard.LargeImage != signed {
-		t.Fatal("native reference went through the catalog")
+		t.Fatalf("native memo: lookups=%d", signs)
+	}
+}
+
+func TestCutover_NativeArtRetriesAnUnresolvedCover(t *testing.T) {
+	h := newCutover(t)
+	h.art = ArtSettings{Policy: ArtPolicy{Providers: []string{art.NativeProvider}, AllowNative: true}, Fallback: testLogo, NativeRevision: "resolved-cover"}
+	calls := 0
+	const signed = "https://images.test/cover?sig=fixture"
+	h.art.ReadNative = func(_, _ string) (art.NativeReference, error) {
+		calls++
+		if calls == 1 {
+			return art.NativeReference{Cover: art.CoverUnknown}, nil
+		}
+		return art.NativeReference{URL: signed, Cover: art.CoverPresent}, nil
+	}
+	h.must(h.Start())
+	h.drain()
+	h.advance(1)
+	h.release("u", "playing", "one")
+	h.drain()
+	h.artwork("card-1", "one", testLogo)
+	h.advance(14)
+	h.tick()
+	if calls != 1 {
+		t.Fatalf("native art retried early: %d", calls)
+	}
+	h.advance(1)
+	h.tick()
+	h.artwork("card-1", "one", signed)
+	if calls != 2 || len(h.remote.history) != 2 {
+		t.Fatalf("native retry: lookups=%d requests=%d", calls, len(h.remote.history))
 	}
 }

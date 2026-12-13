@@ -27,7 +27,7 @@ type ArtSettings struct {
 	Policy         ArtPolicy
 	Fallback       string
 	Catalog        art.CatalogInputs
-	SignNative     func(trackID string) (art.NativeReference, error)
+	ReadNative     func(user, trackID string) (art.NativeReference, error)
 	NativeRevision string
 }
 
@@ -47,8 +47,8 @@ func (r Runtime) artConfig() artConfig {
 		c.Fallback = ""
 	}
 	c.native = art.Native{
-		Allowed: c.Policy.AllowNative && c.NativeRevision != "" && c.SignNative != nil,
-		Sign:    c.SignNative,
+		Allowed: c.Policy.AllowNative && c.NativeRevision != "" && c.ReadNative != nil,
+		Read:    c.ReadNative,
 	}
 	if len(c.Policy.Providers) == 0 {
 		return c
@@ -320,7 +320,7 @@ func (r Runtime) liveArtRequest(user string, stamp artStamp, name, key string, c
 
 func (r Runtime) resolveArt(user string, c artConfig, p artPlay, name string, slot art.CatalogSlot, memo artMemo, cache *art.CatalogCache) (art.CatalogEvidence, bool, error) {
 	if name == art.NativeProvider {
-		e := c.native.Lookup(p.meta, slot.Current, func() int64 { return r.Now().UnixMilli() })
+		e := c.native.Lookup(user, p.meta, slot.Current, func() int64 { return r.Now().UnixMilli() })
 		return e, false, nil
 	}
 	b, err := cache.ReservePacing(slot.Request, r.Now().UnixMilli())
