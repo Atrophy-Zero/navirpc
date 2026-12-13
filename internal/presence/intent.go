@@ -18,7 +18,7 @@ type Report struct {
 type Intent struct {
 	Epoch       string
 	Seq         uint64
-	PlaySeq     uint64 `json:",omitzero"` // B rows dont have one until the next accepted play
+	PlaySeq     uint64 `json:",omitzero"` // saved intents from before play sequencing get one on fresh playback
 	Playing     bool
 	Report      Report
 	StopUntilMs int64 `json:",omitzero"`

@@ -33,7 +33,9 @@ func TestMusicBrainz_MissingJoinphraseCannotMatchAnotherArtist(t *testing.T) {
 
 func TestMusicBrainz_EscapesSearchPhrases(t *testing.T) {
 	req := PrepareCAADiscovery(Meta{Artist: `A\B`, Album: `"Title"`}, CatalogInputs{CAAFindUntagged: true})
+	calls := 0
 	obs := req.Resolve(func(method, endpoint string) (Reply, error) {
+		calls++
 		u, err := url.Parse(endpoint)
 		if err != nil {
 			t.Fatal(err)
@@ -45,8 +47,8 @@ func TestMusicBrainz_EscapesSearchPhrases(t *testing.T) {
 		}
 		return Reply{Status: 200, Body: []byte(`{"count":0,"release-groups":[]}`)}, nil
 	})
-	if obs.Result().State != Miss {
-		t.Fatalf("empty search: %+v", obs.Result())
+	if calls != 1 || obs.Result().State != Miss {
+		t.Fatalf("empty search: calls=%d result=%+v", calls, obs.Result())
 	}
 	if names, err := ParseProviders(`["musicbrainz"]`, true, nil); err == nil || len(names) != 0 {
 		t.Fatalf("internal source in provider list: %v", names)

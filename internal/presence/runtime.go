@@ -140,10 +140,12 @@ func (r Runtime) holdStopped(user string, cur Intent, next *Intent, received int
 		return nil
 	}
 	graceMs := stopGrace.Milliseconds()
-	deadline := addMs(received, graceMs)
-	now := max(received, r.Now().UnixMilli())
 	// the host starts a whole new second here. skip it if we've spent half already
-	if now-received >= graceMs/2 || !cur.PlayingAt(addMs(now, graceMs)) {
+	enoughTime := func() bool {
+		now := max(received, r.Now().UnixMilli())
+		return now-received < graceMs/2 && cur.PlayingAt(addMs(now, graceMs))
+	}
+	if !enoughTime() {
 		return nil
 	}
 	payload, err := json.Marshal(stopWake{Epoch: next.Epoch, User: user})
@@ -154,7 +156,9 @@ func (r Runtime) holdStopped(user string, cur Intent, next *Intent, received int
 	if err := r.ScheduleOnce(int32(stopGrace/time.Second), string(payload), stopWakePrefix+rand.Text()); err != nil {
 		return fmt.Errorf("schedule stopped playback clear: %w", err)
 	}
-	next.StopUntilMs = deadline
+	if enoughTime() {
+		next.StopUntilMs = addMs(received, graceMs)
+	}
 	return nil
 }
 

@@ -43,6 +43,11 @@ func TestCutover_StopThenNextTrackUpdatesHandle(t *testing.T) {
 	if i.Playing || i.StopUntilMs != h.now.UnixMilli()+1000 || len(h.remote.history) != 1 || alarm.count != 1 {
 		t.Fatalf("held stop: playing=%v until=%d requests=%d alarms=%d", i.Playing, i.StopUntilMs, len(h.remote.history), alarm.count)
 	}
+	h.art.Fallback = testLogo
+	h.must(h.Execute(publishLane("u"), []byte("u")))
+	if len(h.remote.history) != 1 {
+		t.Fatalf("restyled during stop hold: %d requests", len(h.remote.history))
+	}
 
 	h.now = h.now.Add(300 * time.Millisecond)
 	h.must(h.play("starting", "phone", "second"))
@@ -121,6 +126,36 @@ func TestCutover_StopWithoutTimeForGraceClears(t *testing.T) {
 			h.drain()
 			if alarm.count != 0 || len(h.remote.visible) != 0 || h.intentRecord().StopUntilMs != 0 {
 				t.Fatalf("stop without grace: alarms=%d visible=%d until=%d", alarm.count, len(h.remote.visible), h.intentRecord().StopUntilMs)
+			}
+		})
+	}
+}
+
+func TestCutover_LateStopRegistrationDoesNotHold(t *testing.T) {
+	for _, cause := range []string{"half the grace spent", "play expires before alarm"} {
+		t.Run(cause, func(t *testing.T) {
+			h, alarm := activeStopRig(t)
+			delay := 750 * time.Millisecond
+			if cause == "play expires before alarm" {
+				h.advance(58)
+				h.now = h.now.Add(250 * time.Millisecond)
+				delay = 400 * time.Millisecond
+			}
+			schedule := h.ScheduleOnce
+			h.ScheduleOnce = func(seconds int32, payload, id string) error {
+				h.now = h.now.Add(delay)
+				return schedule(seconds, payload, id)
+			}
+			h.must(h.play("stopped", "phone", "first"))
+			h.drain()
+			if alarm.count != 1 || h.intentRecord().StopUntilMs != 0 || len(h.remote.visible) != 0 {
+				t.Fatalf("late stop alarm: count=%d hold=%d visible=%d", alarm.count, h.intentRecord().StopUntilMs, len(h.remote.visible))
+			}
+			h.advance(1)
+			h.must(h.Tick(alarm.id, alarm.payload, false))
+			h.drain()
+			if len(h.remote.history) != 2 || h.remote.history[1].op != remove {
+				t.Fatalf("late wake: %+v", h.remote.history)
 			}
 		})
 	}

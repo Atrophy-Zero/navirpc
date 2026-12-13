@@ -151,6 +151,32 @@ func TestCutover_ListenersShareOneLookup(t *testing.T) {
 	}
 }
 
+func TestCutover_SameAlbumSkipPicksUpSharedCover(t *testing.T) {
+	h := newCutover(t)
+	h.art = ArtSettings{Policy: ArtPolicy{Providers: []string{caaRoute}, SharePublic: true}, Fallback: testLogo}
+	calls := 0
+	h.ArtFetch = func(method, endpoint string) (art.Reply, error) {
+		calls++
+		if calls != 1 {
+			t.Fatal("duplicate lookup")
+		}
+		h.advance(1)
+		h.release("u", "playing", "two")
+		h.nextOn(publishLane("u"), "u")
+		h.must(h.step())
+		h.artwork("card-1", "two", testLogo)
+		return frontReply(method, endpoint)
+	}
+	h.must(h.Start())
+	h.drain()
+	h.advance(1)
+	h.release("u", "playing", "one")
+	h.nextOn(publishLane("u"), "u")
+	h.must(h.step())
+	h.drain()
+	h.artwork("card-1", "two", testFront)
+}
+
 func TestCutover_ListenersShareITunesByStorefront(t *testing.T) {
 	const (
 		usImage = "https://is1-ssl.mzstatic.com/image/thumb/us/100x100bb.jpg"

@@ -57,14 +57,24 @@ func TestAudioDB_RejectedKeyOnlyPaces(t *testing.T) {
 }
 
 func TestAudioDB_ThrottlingLeavesOtherProviderDue(t *testing.T) {
-	m := Meta{Artist: "Band", Album: "Record"}
-	req := PrepareCatalog(AudioDBProvider, m, CatalogInputs{})
-	var cache CatalogCache
-	recordCatalog(t, &cache, req, 1_000, Reply{Status: 429, Headers: map[string]string{"retry-after": "75"}})
-	m.Album = "Different record"
-	slots := []CatalogSlot{sharedSlot(PrepareCatalog(AudioDBProvider, m, CatalogInputs{})), sharedSlot(PrepareCatalog("itunes", m, CatalogInputs{}))}
-	if got := cache.Plan(slots, 75_999, ""); got.LookupIndex != 1 || got.RecheckMs != 76_000 {
-		t.Fatalf("throttled provider: %+v", got)
+	for _, tt := range []struct {
+		name  string
+		reply Reply
+		due   int64
+	}{
+		{"no header", Reply{Status: 429}, 61_000},
+		{"longer hint", Reply{Status: 429, Headers: map[string]string{"retry-after": "75"}}, 76_000},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			req := PrepareCatalog(AudioDBProvider, Meta{Artist: "Band", Album: "Record"}, CatalogInputs{})
+			var cache CatalogCache
+			recordCatalog(t, &cache, req, 1_000, tt.reply)
+			m := Meta{Artist: "Band", Album: "Different record"}
+			slots := []CatalogSlot{sharedSlot(PrepareCatalog(AudioDBProvider, m, CatalogInputs{})), sharedSlot(PrepareCatalog("itunes", m, CatalogInputs{}))}
+			if got := cache.Plan(slots, tt.due-1, ""); got.LookupIndex != 1 || got.RecheckMs != tt.due {
+				t.Fatalf("throttled provider: %+v", got)
+			}
+		})
 	}
 }
 

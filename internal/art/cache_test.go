@@ -396,6 +396,24 @@ func TestDecodeCatalogCache_CapsSerializedBytes(t *testing.T) {
 	}
 }
 
+func TestCatalogCache_EvictsOldestWriteAtByteLimit(t *testing.T) {
+	var cache CatalogCache
+	cover := "https://is1-ssl.mzstatic.com/image/thumb/" + strings.Repeat("a", 140<<10) + "/100x100bb.jpg"
+	first := PrepareCatalog("itunes", Meta{Artist: "Air", Album: "Blue"}, CatalogInputs{})
+	second := PrepareCatalog("itunes", Meta{Artist: "Air", Album: "Gold"}, CatalogInputs{})
+	recordCatalog(t, &cache, first, 1_000, iTunesCover("Blue", cover))
+	newCover := strings.Replace(cover, "/100x100bb.jpg", "/200x200bb.jpg", 1)
+	snapshot := recordCatalog(t, &cache, second, 2_000, iTunesCover("Gold", newCover))
+	restored, err := DecodeCatalogCache(snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	slots := []CatalogSlot{sharedSlot(first), sharedSlot(second)}
+	if got := restored.Plan(slots, 3_000, cacheFallback); got.LookupIndex != 0 || got.Image != newCover {
+		t.Fatal("byte eviction lost the newest cover or retained the oldest")
+	}
+}
+
 func TestDecodeCatalogCache_RejectsUnqualifiedCover(t *testing.T) {
 	var c CatalogCache
 	req := PrepareCatalog("coverartarchive", Meta{RGID: frontGroup}, CatalogInputs{})

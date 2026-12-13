@@ -100,9 +100,14 @@ type artMemo struct {
 }
 
 type artPlay struct {
-	stamp artStamp
-	meta  art.Meta
-	until int64
+	stamp    artStamp
+	meta     art.Meta
+	until    int64
+	lastCard *Activity
+}
+
+func (p artPlay) hasCoverChange(plan art.CatalogPlan) bool {
+	return p.lastCard != nil && plan.ImageIndex >= 0 && p.lastCard.LargeImage != plan.Image
 }
 
 func (c artConfig) play(i Intent, epoch string, rev uint64, now int64) artPlay {
@@ -215,7 +220,9 @@ func (r Runtime) liveArt(user, epoch string) (artConfig, artPlay, error) {
 		return artConfig{}, artPlay{}, in.err
 	}
 	c := r.artConfig()
-	return c, c.play(in.intent, epoch, rec.Active.Revision, r.Now().UnixMilli()), nil
+	p := c.play(in.intent, epoch, rec.Active.Revision, r.Now().UnixMilli())
+	p.lastCard = rec.Active.LastCard
+	return c, p, nil
 }
 
 func (r Runtime) runArt(user, epoch string) error {
@@ -224,7 +231,7 @@ func (r Runtime) runArt(user, epoch string) error {
 		return err
 	}
 	cache, memo, before, err := r.planArt(user, c, play)
-	if err != nil || before.LookupIndex < 0 {
+	if err != nil || (before.LookupIndex < 0 && !play.hasCoverChange(before)) {
 		return err
 	}
 	// KV read can stall too, check the play again before sending anything
@@ -240,11 +247,14 @@ func (r Runtime) runArt(user, epoch string) error {
 	slots := c.slots(live, memo, r.ArtFetch != nil)
 	before = cache.Plan(slots, now, c.Fallback)
 	if before.LookupIndex < 0 {
+		if live.hasCoverChange(before) {
+			return r.wakeUser(epoch, user, "v2:w:a:")
+		}
 		return nil
 	}
 	name := c.Policy.Providers[before.LookupIndex]
 	slot := cache.EffectiveSlot(slots[before.LookupIndex], now)
-	// the match changes the next request, keep the old plan around to check the one we sent
+	// a mb hit makes caa next, keep the old inputs to check the search we sent
 	guardCache, guardMemo := cache, memo
 	observed, shared, err := r.resolveArt(user, c, live, name, slot, guardMemo, &cache)
 	if err != nil {
