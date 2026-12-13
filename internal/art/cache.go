@@ -294,7 +294,7 @@ func (o CatalogObservation) Shareable() bool {
 }
 
 func (c *CatalogCache) ReservePacing(req CatalogRequest, nowMs int64) ([]byte, error) {
-	if req.key == "" || req.paceMs <= 0 {
+	if !req.Paced() {
 		return nil, nil
 	}
 	b, err := c.record(req.source, CatalogEvidence{}, nowMs, catalogDeadline(nowMs, req.paceMs))

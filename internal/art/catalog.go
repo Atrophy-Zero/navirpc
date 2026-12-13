@@ -73,6 +73,8 @@ type CatalogRequest struct {
 	unavailable bool
 }
 
+func (r CatalogRequest) Paced() bool { return r.key != "" && r.paceMs > 0 }
+
 type CatalogObservation struct {
 	source string
 	key    string

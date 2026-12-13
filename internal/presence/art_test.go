@@ -212,6 +212,37 @@ func TestCutover_PreferredMissAdoptsCachedCover(t *testing.T) {
 	}
 }
 
+func TestCutover_PacedHitCatchesSameAlbumSuccessor(t *testing.T) {
+	const cover = "https://r2.theaudiodb.com/images/media/album/thumb/cover-1.jpg"
+	h := newCutover(t)
+	h.art = ArtSettings{Policy: ArtPolicy{Providers: []string{art.AudioDBProvider}, SharePublic: true}, Fallback: testLogo}
+	requests := 0
+	h.ArtFetch = func(method, _ string) (art.Reply, error) {
+		requests++
+		if requests != 1 || method != "GET" {
+			t.Fatal("duplicate artwork request")
+		}
+		h.advance(1)
+		h.release("u", "playing", "two")
+		h.nextOn(publishLane("u"), "u")
+		h.must(h.step())
+		h.artwork("card-1", "two", testLogo)
+		if len(h.pending) != 0 {
+			t.Fatalf("queued a redundant artwork task inside pacing: %v", h.pending)
+		}
+		return art.Reply{Status: 200, Body: []byte(`{"album":[{"strArtist":"Album Artist","strAlbum":"Album","strAlbumThumb":"` + cover + `"}]}`)}, nil
+	}
+	h.must(h.Start())
+	h.drain()
+	h.advance(1)
+	h.release("u", "playing", "one")
+	h.drain()
+	h.artwork("card-1", "two", cover)
+	if requests != 1 || len(h.remote.history) != 3 || h.remote.history[2].op != update {
+		t.Fatalf("paced cover adoption: lookups=%d sends=%d", requests, len(h.remote.history))
+	}
+}
+
 func TestCutover_CoverLandsBeforeReportPlansArt(t *testing.T) {
 	for _, tc := range []struct {
 		name      string

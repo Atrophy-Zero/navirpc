@@ -262,8 +262,15 @@ func (r Runtime) runArt(user, epoch string) error {
 	}
 	// the listener memo and wake can't survive a skip
 	c, live, err = r.liveArtRequest(user, play.stamp, name, slot.Key(), guardCache, guardMemo)
-	if err != nil || live.stamp.PlaySeq == 0 {
+	if err != nil {
 		return err
+	}
+	if live.stamp.PlaySeq == 0 {
+		// pacing can keep the next report from queuing the art turn it would normally get
+		if slot.Request.Paced() && shared && observed.State == art.Hit && observed.URL != "" {
+			return r.wakeSharedCover(user, play.stamp, observed.URL)
+		}
+		return nil
 	}
 	now = r.Now().UnixMilli()
 	if now >= live.until {
@@ -303,6 +310,19 @@ func (r Runtime) runArt(user, epoch string) error {
 		return errors.Join(wakeErr, r.wake(epoch, "v3:w:art:"+user, artQueue, user))
 	}
 	return wakeErr
+}
+
+func (r Runtime) wakeSharedCover(user string, prior artStamp, image string) error {
+	c, play, err := r.liveArt(user, prior.Epoch)
+	if err != nil || play.stamp.PlaySeq == 0 || play.stamp == prior ||
+		play.stamp.Revision != prior.Revision || play.stamp.Policy != prior.Policy {
+		return err
+	}
+	_, _, plan, err := r.planArt(user, c, play)
+	if err != nil || plan.Image != image || !play.hasCoverChange(plan) {
+		return err
+	}
+	return r.wakeUser(prior.Epoch, user, "v2:w:a:")
 }
 
 func (r Runtime) liveArtRequest(user string, stamp artStamp, name, key string, cache art.CatalogCache, memo artMemo) (artConfig, artPlay, error) {
