@@ -222,6 +222,9 @@ func evidence(key string, result Result, previous CatalogEvidence, nowMs int64) 
 
 // Record returns the whole bounded snapshot for the serial writer, or nil when there's no change
 func (c *CatalogCache) Record(o CatalogObservation, nowMs int64) ([]byte, error) {
+	if o.result.playLocal {
+		return nil, nil
+	}
 	var row CatalogEvidence
 	if o.share && (o.result.State != Hit || shareableCover(o.source, o.key, o.result.URL)) {
 		row = o.Evidence(c.entry(o.key, nowMs), nowMs)

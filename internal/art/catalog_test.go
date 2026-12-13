@@ -176,6 +176,8 @@ func TestLastFM_OnlyAlbumEvidenceCanMiss(t *testing.T) {
 		{"wrong artist", 200, `{"album":{"artist":"Air Supply","name":"Blue","image":[{"#text":"https://cdn.test/cover.jpg"}]}}`, Result{State: Miss}},
 		{"malformed album", 200, `{"album":{"name":"Blue"}}`, Result{State: Temporary}},
 		{"ambiguous error", 200, `{"error":6,"message":"Album not found"}`, Result{State: Temporary}},
+		{"invalid api key", 200, `{"error":10}`, Result{State: Temporary, playLocal: true}},
+		{"suspended api key", 403, `{"error":26}`, Result{State: Temporary, playLocal: true}},
 		{"api throttle", 200, `{"error":29}`, Result{State: Temporary, WaitMs: 45_000}},
 		{"http throttle", 429, ``, Result{State: Temporary, WaitMs: 45_000}},
 	} {

@@ -330,6 +330,42 @@ func TestCutover_ChangedRequestDropsLateCover(t *testing.T) {
 	}
 }
 
+func TestCutover_LastFMKeyReplacementDoesNotInheritBackoff(t *testing.T) {
+	const cover = "https://lastfm.freetls.fastly.net/i/u/300x300/3b54885952161aaea4ce2965b2db1638.png"
+	h := newCutover(t)
+	h.art = ArtSettings{
+		Policy: ArtPolicy{Providers: []string{"lastfm"}, SharePublic: true}, Fallback: testLogo,
+		Catalog: art.CatalogInputs{LastFMKey: "fixture-rejected"},
+	}
+	var requests int
+	h.ArtFetch = func(_, endpoint string) (art.Reply, error) {
+		requests++
+		if strings.Contains(endpoint, "api_key=fixture-rejected&") {
+			return art.Reply{Status: 200, Body: []byte(`{"error":10}`)}, nil
+		}
+		if !strings.Contains(endpoint, "api_key=fixture-replacement&") {
+			t.Fatal("unexpected fixture key")
+		}
+		return art.Reply{Status: 200, Body: []byte(`{"album":{"artist":"Album Artist","name":"Album","image":[{"#text":"` + cover + `"}]}}`)}, nil
+	}
+	h.must(h.Start())
+	h.drain()
+	h.advance(1)
+	h.release("u", "playing", "one")
+	h.drain()
+	h.artwork("card-1", "one", testLogo)
+	memo, err := (runtimeStore{h.KV}).art("u")
+	if err != nil || memo.Evidence["lastfm"].State != art.Temporary || h.store.rows[catalogKey] != nil {
+		t.Fatalf("credential retry: memo=%+v shared=%v err=%v", memo.Evidence["lastfm"], h.store.rows[catalogKey] != nil, err)
+	}
+	h.art.Catalog.LastFMKey = "fixture-replacement"
+	h.tick()
+	h.artwork("card-1", "one", cover)
+	if requests != 2 || !bytes.Contains(h.store.rows[catalogKey], []byte(cover)) {
+		t.Fatalf("corrected key: requests=%d shared=%v", requests, h.store.rows[catalogKey] != nil)
+	}
+}
+
 func TestCutover_ResumeIgnoresMemoFromInterruptedSave(t *testing.T) {
 	h := newCutover(t)
 	h.art = ArtSettings{Policy: ArtPolicy{Providers: []string{"itunes"}}, Fallback: testLogo}

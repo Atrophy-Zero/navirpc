@@ -23,9 +23,10 @@ const (
 )
 
 type Result struct {
-	State  Outcome
-	URL    string
-	WaitMs int64
+	State     Outcome
+	URL       string
+	WaitMs    int64
+	playLocal bool
 }
 
 type Reply struct {

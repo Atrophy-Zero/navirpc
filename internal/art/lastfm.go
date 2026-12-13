@@ -28,7 +28,7 @@ func prepareLastFM(m Meta, in CatalogInputs) CatalogRequest {
 		if err != nil {
 			return Result{State: Temporary}
 		}
-		if r.Status != http.StatusOK {
+		if r.Status == http.StatusTooManyRequests {
 			return r.temporary()
 		}
 		var page struct {
@@ -39,8 +39,18 @@ func prepareLastFM(m Meta, in CatalogInputs) CatalogRequest {
 				Images []json.RawMessage `json:"image"`
 			} `json:"album"`
 		}
+		if json.Unmarshal(r.Body, &page) != nil {
+			return r.temporary()
+		}
+		if len(page.Error) != 0 {
+			var code int
+			if json.Unmarshal(page.Error, &code) == nil && (code == 10 || code == 26) {
+				// dont make a bad keys replacement wait on an album
+				return Result{State: Temporary, playLocal: true}
+			}
+		}
 		// last.fm will happily send an API error with HTTP 200, even code 6 tells us fuck all about the cover
-		if json.Unmarshal(r.Body, &page) != nil || len(page.Error) != 0 || page.Album == nil ||
+		if r.Status != http.StatusOK || len(page.Error) != 0 || page.Album == nil ||
 			words(page.Album.Artist) == "" || words(page.Album.Name) == "" {
 			return r.temporary()
 		}
