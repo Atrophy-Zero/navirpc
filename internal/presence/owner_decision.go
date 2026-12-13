@@ -64,7 +64,8 @@ func (r *OwnerRecord) earlierClear(active mutation, in ownerInputs, now int64) u
 	if in.intent.Burst.Binding == r.Active.Identity {
 		opening = max(opening, in.intent.Burst.UntilMs)
 	}
-	// once a send has had its turn past the opening, go back to normal ordering
+	opening = r.Active.recoveryOpening(update, opening)
+	// a send at or after the opening restores normal order
 	if opening <= last || opening > now {
 		return 0
 	}
@@ -116,13 +117,20 @@ func (r *OwnerRecord) operationAt(s *BindingSession, op string, now int64) (int6
 	if s.Pending != "" || s.Login.Dead || s.Login.Refresh == "" || now <= 0 {
 		return 0, false
 	}
-	if now < s.WaitUntilMs && (op != remove || s.WaitOp == remove || s.WaitOp == "") {
-		return 0, false
-	}
-	if s.renewalParked(op, now) {
+	if s.recoveryOpening(op, now) > now {
 		return 0, false
 	}
 	return futureGate(now, max(r.RateUntilMs, r.budgetAt(op, now))), true
+}
+
+func (s *BindingSession) recoveryOpening(op string, at int64) int64 {
+	if op != remove || s.WaitOp == remove || s.WaitOp == "" {
+		at = max(at, s.WaitUntilMs)
+	}
+	if s.renewalParked(op, at) {
+		at = s.RenewAfterMs
+	}
+	return at
 }
 
 func (s *BindingSession) renewalParked(op string, now int64) bool {

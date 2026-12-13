@@ -118,6 +118,55 @@ func TestOwner_LateWakeKeepsTheEarlierClearFirst(t *testing.T) {
 	h.show("card-2", "three", "bearer-b")
 }
 
+func TestOwner_LateWakeOrdersClearAgainstRenewalWait(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		renewAfter  int64
+		validBearer bool
+		wantOp      string
+	}{
+		{"later renewal", 103_000, false, remove},
+		{"same opening", 102_500, false, update},
+		{"usable old bearer", 103_000, true, update},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newOwnerRig(t)
+			h.firstCard()
+			h.bind("b")
+			h.report("playing", "two")
+			h.wake()
+			h.now = 101_000
+			h.report("playing", "three")
+			r := savedOwner(t, h.store)
+			if !tc.validBearer {
+				r.Active.Login.ExpiresAt = h.now / 1000
+			}
+			r.Active.RenewAfterMs = tc.renewAfter
+			if err := h.store.SaveOwner("u", r); err != nil {
+				t.Fatal(err)
+			}
+			o := h.owner()
+			armed := int64(0)
+			o.armPublishWake = func(_ string, at int64) error { armed = at; return nil }
+			h.remote.outcome = func(c cardCall) (bool, error) {
+				return false, &SessionError{Op: c.op, Kind: Throttled, WaitMs: 1_500}
+			}
+			requireSessionError(t, o.Wake("u"), Throttled)
+			if err := o.Wake("u"); err != nil || armed != 102_500 || len(h.remote.history) != 3 {
+				t.Fatalf("retirement deadline: at=%d sends=%d err=%v", armed, len(h.remote.history), err)
+			}
+			h.now = 103_100
+			h.remote.outcome = nil
+			if err := o.Wake("u"); err != nil {
+				t.Fatal(err)
+			}
+			if len(h.remote.history) != 4 || h.remote.history[3].op != tc.wantOp {
+				t.Fatalf("late wake: history=%v", h.remote.history)
+			}
+		})
+	}
+}
+
 func TestOwner_ArtReadDelayDoesNotParkReadyWork(t *testing.T) {
 	h := newOwnerRig(t)
 	h.firstCard()
