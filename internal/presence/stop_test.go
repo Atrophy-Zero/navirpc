@@ -4,6 +4,8 @@ import (
 	"errors"
 	"testing"
 	"time"
+
+	"atrophy/navirpc/internal/auth"
 )
 
 type stopAlarm struct {
@@ -98,5 +100,28 @@ func TestCutover_OneShotFailureClearsWithoutGrace(t *testing.T) {
 	if len(h.remote.visible) != 0 || len(h.remote.history) != 2 || h.remote.history[1].op != remove || h.intentRecord().StopUntilMs != 0 {
 		t.Fatalf("failed schedule held card: visible=%d requests=%d until=%d",
 			len(h.remote.visible), len(h.remote.history), h.intentRecord().StopUntilMs)
+	}
+}
+
+func TestCutover_StopWithoutTimeForGraceClears(t *testing.T) {
+	for _, cause := range []string{"slow report", "play about to expire"} {
+		t.Run(cause, func(t *testing.T) {
+			h, alarm := activeStopRig(t)
+			if cause == "slow report" {
+				read := h.ReadBindings
+				h.ReadBindings = func() (auth.Bindings, error) {
+					h.ReadBindings = read
+					h.now = h.now.Add(750 * time.Millisecond)
+					return read()
+				}
+			} else {
+				h.advance(59)
+			}
+			h.must(h.play("stopped", "phone", "first"))
+			h.drain()
+			if alarm.count != 0 || len(h.remote.visible) != 0 || h.intentRecord().StopUntilMs != 0 {
+				t.Fatalf("stop without grace: alarms=%d visible=%d until=%d", alarm.count, len(h.remote.visible), h.intentRecord().StopUntilMs)
+			}
+		})
 	}
 }

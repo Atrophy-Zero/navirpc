@@ -136,7 +136,14 @@ func (r Runtime) PlaybackReport(user string, sourceSecond int64, report Report) 
 type stopWake struct{ Epoch, User string }
 
 func (r Runtime) holdStopped(user string, cur Intent, next *Intent, received int64) error {
-	if r.ScheduleOnce == nil || cur.Epoch != next.Epoch || !cur.PlayingAt(received) || next.Report.State != "stopped" {
+	if r.ScheduleOnce == nil || cur.Epoch != next.Epoch || next.Report.State != "stopped" {
+		return nil
+	}
+	graceMs := stopGrace.Milliseconds()
+	deadline := addMs(received, graceMs)
+	now := max(received, r.Now().UnixMilli())
+	// the host starts a whole new second here. skip it if we've spent half already
+	if now-received >= graceMs/2 || !cur.PlayingAt(addMs(now, graceMs)) {
 		return nil
 	}
 	payload, err := json.Marshal(stopWake{Epoch: next.Epoch, User: user})
@@ -147,7 +154,7 @@ func (r Runtime) holdStopped(user string, cur Intent, next *Intent, received int
 	if err := r.ScheduleOnce(int32(stopGrace/time.Second), string(payload), stopWakePrefix+rand.Text()); err != nil {
 		return fmt.Errorf("schedule stopped playback clear: %w", err)
 	}
-	next.StopUntilMs = addMs(received, stopGrace.Milliseconds())
+	next.StopUntilMs = deadline
 	return nil
 }
 
