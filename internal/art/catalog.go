@@ -52,6 +52,7 @@ type Fetch func(method, endpoint string) (Reply, error)
 type CatalogInputs struct {
 	LastFMKey        string
 	ITunesStorefront string
+	AudioDBKey       string
 }
 
 type catalogFactory func(Meta, CatalogInputs) CatalogRequest
@@ -66,6 +67,7 @@ type CatalogRequest struct {
 	source      string
 	key         string
 	lookup      func(Fetch) Result
+	paceMs      int64
 	unavailable bool
 }
 
@@ -73,6 +75,7 @@ type CatalogObservation struct {
 	source string
 	key    string
 	result Result
+	paceMs int64
 	share  bool
 }
 
@@ -112,7 +115,7 @@ func (r CatalogRequest) Resolve(fetch Fetch) CatalogObservation {
 	case r.lookup == nil:
 		return CatalogObservation{result: Result{State: Miss}}
 	default:
-		return CatalogObservation{source: r.source, key: r.key, result: r.lookup(fetch)}
+		return CatalogObservation{source: r.source, key: r.key, result: r.lookup(fetch), paceMs: r.paceMs}
 	}
 }
 

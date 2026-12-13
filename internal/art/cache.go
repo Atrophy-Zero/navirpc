@@ -145,7 +145,10 @@ func (e CatalogEvidence) validShared() bool {
 	if _, err := hex.DecodeString(digest); err != nil {
 		return false
 	}
-	return e.State != Hit || shareableCover(source, e.Key, e.URL)
+	if e.State == Hit {
+		return shareableCover(source, e.Key, e.URL)
+	}
+	return source != AudioDBProvider
 }
 
 func shareableCover(source, key, raw string) bool {
@@ -162,6 +165,8 @@ func shareableCover(source, key, raw string) bool {
 		return strings.EqualFold(u.Hostname(), "is1-ssl.mzstatic.com") && ok && asset != ""
 	case "lastfm":
 		return strings.EqualFold(u.Hostname(), "lastfm.freetls.fastly.net") && lastFMImagePath.MatchString(u.Path) && !lastFMPlaceholder(u.Path)
+	case AudioDBProvider:
+		return strings.EqualFold(u.Hostname(), "r2.theaudiodb.com") && audioDBImage.MatchString(u.Path)
 	default:
 		return false
 	}
@@ -220,18 +225,33 @@ func evidence(key string, result Result, previous CatalogEvidence, nowMs int64) 
 	return e
 }
 
+func (o CatalogObservation) Shareable() bool {
+	if o.key == "" || o.result.playLocal {
+		return false
+	}
+	switch o.result.State {
+	case Hit:
+		return shareableCover(o.source, o.key, o.result.URL)
+	case Miss, Temporary:
+		return o.source != AudioDBProvider
+	default:
+		return false
+	}
+}
+
 // Record returns the whole bounded snapshot for the serial writer, or nil when there's no change
 func (c *CatalogCache) Record(o CatalogObservation, nowMs int64) ([]byte, error) {
-	if o.result.playLocal {
-		return nil, nil
-	}
 	var row CatalogEvidence
-	if o.share && (o.result.State != Hit || shareableCover(o.source, o.key, o.result.URL)) {
+	if o.share && o.Shareable() {
 		row = o.Evidence(c.entry(o.key, nowMs), nowMs)
 	}
+	wait := o.paceMs
+	if o.result.State == Temporary && !o.result.playLocal {
+		wait = max(wait, o.result.WaitMs)
+	}
 	var cooldown int64
-	if o.result.State == Temporary && o.source != "" && o.result.WaitMs > 0 {
-		cooldown = catalogDeadline(nowMs, o.result.WaitMs)
+	if o.source != "" && wait > 0 {
+		cooldown = catalogDeadline(nowMs, wait)
 	}
 	// back off still applies to the next album, even with sharing off
 	if row.Key == "" && cooldown <= c.data.Cooldowns[o.source] {

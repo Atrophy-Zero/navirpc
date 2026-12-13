@@ -72,6 +72,13 @@ func (r Runtime) artConfig() artConfig {
 			key = strconv.AppendQuote(append(key, 0), country)
 		}
 	}
+	if slices.Contains(c.Policy.Providers, art.AudioDBProvider) {
+		value, ok := art.AudioDBKey(c.Catalog.AudioDBKey)
+		if !ok {
+			value = "!"
+		}
+		key = strconv.AppendQuote(append(key, 0, 'a', 'd', 'b', '='), value)
+	}
 	hash := sha256.Sum256(key)
 	c.policyID = hex.EncodeToString(hash[:])
 	return c
@@ -289,7 +296,7 @@ func (r Runtime) resolveArt(epoch string, c artConfig, p artPlay, name string, s
 	o := slot.Request.Resolve(r.ArtFetch)
 	now := r.Now().UnixMilli()
 	var share bool
-	if slot.Share {
+	if slot.Share && o.Shareable() {
 		live := r.artConfig().slot(name, p.meta, art.CatalogEvidence{}, r.ArtFetch != nil)
 		share = live.Share && live.Key() != "" && live.Key() == slot.Key()
 	}

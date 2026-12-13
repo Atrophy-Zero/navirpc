@@ -366,6 +366,46 @@ func TestCutover_LastFMKeyReplacementDoesNotInheritBackoff(t *testing.T) {
 	}
 }
 
+func TestCutover_AudioDBKeyReplacementAndSharedCover(t *testing.T) {
+	const cover = "https://r2.theaudiodb.com/images/media/album/thumb/cover-1.jpg"
+	h := newCutover(t)
+	h.ReadBindings = func() (auth.Bindings, error) {
+		return auth.ParseBindings(`[{"username":"u","token":"seed"},{"username":"v","token":"other"}]`, "app"), nil
+	}
+	h.art = ArtSettings{
+		Policy: ArtPolicy{Providers: []string{art.AudioDBProvider}, SharePublic: true}, Fallback: testLogo,
+		Catalog: art.CatalogInputs{AudioDBKey: "fixture-rejected"},
+	}
+	var calls []string
+	h.ArtFetch = func(method, endpoint string) (art.Reply, error) {
+		calls = append(calls, method+" "+endpoint)
+		if strings.Contains(endpoint, "/fixture-rejected/") {
+			return art.Reply{Status: 404}, nil
+		}
+		return art.Reply{Status: 200, Body: []byte(`{"album":[{"strArtist":"Album Artist","strAlbum":"Album","strAlbumThumb":"` + cover + `"}]}`)}, nil
+	}
+	h.must(h.Start())
+	h.drain()
+	h.advance(1)
+	h.release("u", "playing", "one")
+	h.drain()
+	h.artwork("card-1", "one", testLogo)
+	h.art.Catalog.AudioDBKey = "fixture-replacement"
+	h.advance(2)
+	h.tick()
+	h.artwork("card-1", "one", cover)
+	h.art.Catalog.AudioDBKey = ""
+	h.release("v", "playing", "two")
+	h.drain()
+	h.artwork("card-3", "two", cover)
+	if !slices.Equal(calls, []string{
+		"GET https://www.theaudiodb.com/api/v1/json/fixture-rejected/searchalbum.php?a=Album&s=Album+Artist",
+		"GET https://www.theaudiodb.com/api/v1/json/fixture-replacement/searchalbum.php?a=Album&s=Album+Artist",
+	}) || bytes.Contains(h.store.rows[catalogKey], []byte("fixture-")) {
+		t.Fatalf("album lookups: %d", len(calls))
+	}
+}
+
 func TestCutover_ResumeIgnoresMemoFromInterruptedSave(t *testing.T) {
 	h := newCutover(t)
 	h.art = ArtSettings{Policy: ArtPolicy{Providers: []string{"itunes"}}, Fallback: testLogo}
