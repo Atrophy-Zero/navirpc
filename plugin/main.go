@@ -51,7 +51,7 @@ func runtime() presence.Runtime {
 			return settings
 		},
 		ArtFetch: fetchArt,
-		Schedule: schedule, CreateQueue: createQueue, Enqueue: enqueue, TaskStatus: taskStatus,
+		Schedule: schedule, ScheduleOnce: scheduleOnce, CreateQueue: createQueue, Enqueue: enqueue, TaskStatus: taskStatus,
 		ScanTiming: func(setup, visits time.Duration) {
 			pdk.Log(pdk.LogDebug, fmt.Sprintf("navirpc: scan setup %s, visits %s", setup, visits))
 		},

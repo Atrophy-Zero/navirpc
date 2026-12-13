@@ -2,9 +2,11 @@ package presence
 
 import (
 	"crypto/rand"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
+	"strings"
 	"time"
 
 	"atrophy/navirpc/internal/art"
@@ -12,8 +14,10 @@ import (
 )
 
 const (
-	TickCron   = "@every 15s"
-	ScheduleID = "keepalive"
+	TickCron       = "@every 15s"
+	ScheduleID     = "keepalive"
+	stopWakePrefix = "stopped:"
+	stopGrace      = time.Second
 )
 
 type Runtime struct {
@@ -26,6 +30,7 @@ type Runtime struct {
 	Artwork      func() ArtSettings
 	ArtFetch     art.Fetch
 	Schedule     func(cron, payload, id string) error
+	ScheduleOnce func(seconds int32, payload, id string) error
 	CreateQueue  func(name string) error
 	Enqueue      func(queue string, payload []byte) (string, error)
 	TaskStatus   func(id string) (string, error)
@@ -77,6 +82,7 @@ func (r Runtime) Authorized(user string) (bool, error) {
 }
 
 func (r Runtime) PlaybackReport(user string, sourceSecond int64, report Report) error {
+	received := r.Now().UnixMilli()
 	s := runtimeStore{r.KV}
 	load, found, err := s.load()
 	if err != nil || !found {
@@ -99,6 +105,7 @@ func (r Runtime) PlaybackReport(user string, sourceSecond int64, report Report) 
 	if !changed {
 		return nil
 	}
+	holdErr := r.holdStopped(user, cur, &next, received)
 	beforeSave, found, err := s.load()
 	if err != nil || !found || beforeSave.Epoch != load.Epoch {
 		return err
@@ -123,18 +130,50 @@ func (r Runtime) PlaybackReport(user string, sourceSecond int64, report Report) 
 	if next.Playing {
 		return errors.Join(wakeErr, r.wakeReportArt(user, load.Epoch, next))
 	}
-	return wakeErr
+	return errors.Join(holdErr, wakeErr)
 }
 
-func (r Runtime) Tick(id, epoch string, recurring bool) error {
-	if id != ScheduleID || !recurring || epoch == "" {
+type stopWake struct{ Epoch, User string }
+
+func (r Runtime) holdStopped(user string, cur Intent, next *Intent, received int64) error {
+	if r.ScheduleOnce == nil || cur.Epoch != next.Epoch || !cur.PlayingAt(received) || next.Report.State != "stopped" {
 		return nil
 	}
-	ok, err := r.ready(epoch)
+	payload, err := json.Marshal(stopWake{Epoch: next.Epoch, User: user})
+	if err != nil {
+		return err
+	}
+	// arm it first
+	if err := r.ScheduleOnce(int32(stopGrace/time.Second), string(payload), stopWakePrefix+rand.Text()); err != nil {
+		return fmt.Errorf("schedule stopped playback clear: %w", err)
+	}
+	next.StopUntilMs = addMs(received, stopGrace.Milliseconds())
+	return nil
+}
+
+func (r Runtime) Tick(id, payload string, recurring bool) error {
+	if !recurring && strings.HasPrefix(id, stopWakePrefix) {
+		var wake stopWake
+		if err := decodeRecord([]byte(payload), &wake, "Epoch", "User"); err != nil {
+			return err
+		}
+		if _, err := ListenerKey(IntentPrefix, wake.User); err != nil {
+			return err
+		}
+		ok, err := r.ready(wake.Epoch)
+		if err != nil || !ok {
+			return err
+		}
+		return r.wakeUser(wake.Epoch, wake.User, "v2:w:s:")
+	}
+	if id != ScheduleID || !recurring || payload == "" {
+		return nil
+	}
+	ok, err := r.ready(payload)
 	if err != nil || !ok {
 		return err
 	}
-	return r.wake(epoch, "v2:w:t", scanQueue, scanPayload)
+	return r.wake(payload, "v2:w:t", scanQueue, scanPayload)
 }
 
 func (r Runtime) ready(epoch string) (bool, error) {

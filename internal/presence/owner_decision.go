@@ -99,7 +99,7 @@ func (r *OwnerRecord) action(rev uint64, in ownerInputs, now int64) mutation {
 	matches := in.hasBinding && in.binding.Matches(s.Login)
 	i := in.intent
 	_, _, expires, validClock := playClock(i.Report)
-	stop := in.intentOK && (!i.Playing || (validClock && now >= expires))
+	stop := in.intentOK && ((!i.Playing && now >= i.StopUntilMs) || (validClock && now >= expires))
 	if !active || s.NeedsClear || in.absent || (in.hasBinding && !matches) || in.grantRemoved || stop {
 		if s.Handle != "" && r.due(s, remove, now) {
 			return mutation{rev: rev, op: remove}

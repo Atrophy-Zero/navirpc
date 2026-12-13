@@ -16,13 +16,14 @@ type Report struct {
 }
 
 type Intent struct {
-	Epoch     string
-	Seq       uint64
-	PlaySeq   uint64 `json:",omitzero"` // B rows dont have one until the next accepted play
-	Playing   bool
-	Report    Report
-	Displaced map[string]DisplacedPlay
-	Terminals []terminalWatermark `json:",omitempty"`
+	Epoch       string
+	Seq         uint64
+	PlaySeq     uint64 `json:",omitzero"` // B rows dont have one until the next accepted play
+	Playing     bool
+	Report      Report
+	StopUntilMs int64 `json:",omitzero"`
+	Displaced   map[string]DisplacedPlay
+	Terminals   []terminalWatermark `json:",omitempty"`
 }
 
 type DisplacedPlay struct {
@@ -66,7 +67,8 @@ func ApplyReport(cur Intent, r Report, epoch string) (Intent, bool) {
 			next.Displaced[r.Player] = old
 			return next, true
 		}
-		if r.AtMs < next.Report.AtMs || (!next.Playing && r.AtMs == next.Report.AtMs) {
+		endsHold := next.StopUntilMs != 0 && r.State != "stopped"
+		if r.AtMs < next.Report.AtMs || (!next.Playing && r.AtMs == next.Report.AtMs && !endsHold) {
 			return cur, false
 		}
 		next.Playing = false
@@ -126,7 +128,10 @@ func ApplyReport(cur Intent, r Report, epoch string) (Intent, bool) {
 		}
 	}
 	next.Report = r
-	if next.Playing || cur.Playing {
+	if r.State != "stopped" {
+		next.StopUntilMs = 0
+	}
+	if next.Playing || cur.Playing || (cur.Epoch == epoch && cur.StopUntilMs != 0 && next.StopUntilMs == 0) {
 		next.Seq++
 	}
 	if newPlay {

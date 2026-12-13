@@ -25,6 +25,13 @@ func schedule(cron, epoch, id string) error {
 	return nil
 }
 
+func scheduleOnce(seconds int32, payload, id string) error {
+	if _, err := host.SchedulerScheduleOneTime(seconds, payload, id); err != nil {
+		return errors.New("host one-shot registration failed")
+	}
+	return nil
+}
+
 func createQueue(name string) error {
 	if err := host.TaskCreateQueue(name, host.QueueConfig{Concurrency: 1}); err != nil {
 		return errors.New("host queue registration failed")
