@@ -23,7 +23,7 @@ func TestCatalogCache_WaitingFrontDoesNotHideLowerCover(t *testing.T) {
 	recordCatalog(t, &c, front, 1_000, Reply{Status: 429, Headers: map[string]string{"retry-after": "45"}})
 	for _, request := range []CatalogRequest{front, other} {
 		if got := c.Plan([]CatalogSlot{sharedSlot(request), local}, 45_999, cacheFallback); got != (CatalogPlan{
-			Image: "https://cdn.test/blue.jpg", ImageIndex: 1, ImageUntilMs: 86_401_000, LookupIndex: -1, RecheckMs: 46_000,
+			Image: "https://cdn.test/blue.jpg", ImageIndex: 1, ImageUntilMs: 86_401_000, ImageLocal: true, LookupIndex: -1, RecheckMs: 46_000,
 		}) {
 			t.Fatalf("waiting provider: %+v", got)
 		}
@@ -39,6 +39,64 @@ func TestCatalogCache_WaitingFrontDoesNotHideLowerCover(t *testing.T) {
 	recordCatalog(t, &c, other, 46_001, Reply{Status: 503, Headers: map[string]string{"retry-after": "30"}})
 	if got := c.Plan(requests, 46_002, cacheFallback); got.Image != frontURL {
 		t.Fatalf("host cooldown invalidated an existing hit: %+v", got)
+	}
+}
+
+func TestCatalogCache_DiscoveryCanUseTaggedFront(t *testing.T) {
+	var cache CatalogCache
+	m := Meta{Artist: "Band", Album: "Record"}
+	search := PrepareCAADiscovery(m, CatalogInputs{CAAFindUntagged: true})
+	recordCatalog(t, &cache, search, 1_000, Reply{Status: 200, Body: []byte(
+		`{"count":1,"release-groups":[{"id":"` + frontGroup + `","title":"Record","artist-credit":[{"name":"Band"}]}]}`,
+	)})
+	front := PrepareCatalog("coverartarchive", Meta{RGID: frontGroup}, CatalogInputs{})
+	saved := recordCatalog(t, &cache, front, 1_100, Reply{Status: 200, Headers: map[string]string{"content-type": "image/jpeg"}})
+	cache, err := DecodeCatalogCache(saved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	slots := []CatalogSlot{{Discovery: search, Share: true}}
+	if got := cache.Plan(slots, 1_999, cacheFallback); got.Image != frontURL || got.LookupIndex != -1 || got.ImageUntilMs != 86_401_000 {
+		t.Fatalf("discovered cover: %+v", got)
+	}
+	other := PrepareCAADiscovery(Meta{Artist: "Band", Album: "Different record"}, CatalogInputs{CAAFindUntagged: true})
+	second := []CatalogSlot{{Discovery: other, Share: true}}
+	if got := cache.Plan(second, 1_999, cacheFallback); got.LookupIndex != -1 || got.RecheckMs != 2_000 {
+		t.Fatalf("second search during pacing: %+v", got)
+	}
+	if got := cache.Plan(second, 2_000, cacheFallback); got.LookupIndex != 0 {
+		t.Fatalf("second search after pacing: %+v", got)
+	}
+	if got := cache.Plan(slots, 86_401_000, cacheFallback); got.Image != cacheFallback || got.LookupIndex != 0 {
+		t.Fatalf("expired discovery: %+v", got)
+	}
+}
+
+func TestCatalogCache_ReusesDeployedCAAFront(t *testing.T) {
+	const deployed = `{"v":1,"entries":[{"key":"coverartarchive:e370e1923c3ef260e2ba85a3ed6482d871b4cf9a314f6eb989dc5d3d6c31e4a1","state":2,"url":"https://coverartarchive.org/release-group/48140466-cff6-3222-bd55-63c27e43190d/front","due":86401000,"expires":86401000}]}`
+	cache, err := DecodeCatalogCache([]byte(deployed))
+	if err != nil {
+		t.Fatal(err)
+	}
+	front := PrepareCatalog("coverartarchive", Meta{RGID: frontGroup}, CatalogInputs{})
+	if got := cache.Plan([]CatalogSlot{sharedSlot(front)}, 3_000, cacheFallback); got.Image != frontURL || got.LookupIndex != -1 {
+		t.Fatalf("deployed caa cover: %+v", got)
+	}
+}
+
+func TestCatalogCache_RejectsIdentityInWrongSlot(t *testing.T) {
+	for _, e := range []CatalogEvidence{
+		{Key: catalogKey(musicBrainzSource, []string{"Band", "Record"}), State: Hit, URL: frontURL, ReleaseGroupID: frontGroup},
+		{Key: catalogKey("itunes", []string{"Band", "Record"}), State: Hit, ReleaseGroupID: frontGroup},
+	} {
+		e.DueMs, e.ExpiresMs = 86_401_000, 86_401_000
+		b, err := json.Marshal(catalogSnapshot{Version: catalogCacheVersion, Entries: []CatalogEvidence{e}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := DecodeCatalogCache(b); err == nil {
+			t.Fatalf("restored invalid identity: %+v", e)
+		}
 	}
 }
 

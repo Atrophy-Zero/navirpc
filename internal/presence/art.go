@@ -79,6 +79,9 @@ func (r Runtime) artConfig() artConfig {
 		}
 		key = strconv.AppendQuote(append(key, 0, 'a', 'd', 'b', '='), value)
 	}
+	if c.Catalog.CAAFindUntagged && slices.Contains(c.Policy.Providers, "coverartarchive") {
+		key = append(key, 0, 'c', 'a', 'a', '+')
+	}
 	hash := sha256.Sum256(key)
 	c.policyID = hex.EncodeToString(hash[:])
 	return c
@@ -90,9 +93,10 @@ type artStamp struct {
 }
 
 type artMemo struct {
-	For      artStamp
-	UntilMs  int64
-	Evidence map[string]art.CatalogEvidence
+	For       artStamp
+	UntilMs   int64
+	Evidence  map[string]art.CatalogEvidence
+	Discovery art.CatalogEvidence `json:",omitzero"`
 }
 
 type artPlay struct {
@@ -124,17 +128,22 @@ func (c artConfig) shares(name string) bool {
 func (c artConfig) slots(p artPlay, m artMemo, catalog bool) []art.CatalogSlot {
 	slots := make([]art.CatalogSlot, len(c.Policy.Providers))
 	for i, name := range c.Policy.Providers {
-		slots[i] = c.slot(name, p.meta, m.Evidence[name], catalog)
+		slots[i] = c.slot(name, p.meta, m, catalog)
 	}
 	return slots
 }
 
-func (c artConfig) slot(name string, meta art.Meta, current art.CatalogEvidence, catalog bool) art.CatalogSlot {
+func (c artConfig) slot(name string, meta art.Meta, memo artMemo, catalog bool) art.CatalogSlot {
+	current := memo.Evidence[name]
 	switch {
 	case name == art.NativeProvider:
 		return c.native.Slot(meta, current)
 	case catalog:
-		return art.CatalogSlot{Request: art.PrepareCatalog(name, meta, c.Catalog), Current: current, Share: c.shares(name)}
+		slot := art.CatalogSlot{Request: art.PrepareCatalog(name, meta, c.Catalog), Current: current, Share: c.shares(name)}
+		if name == "coverartarchive" {
+			slot.Discovery, slot.DiscoveryCurrent = art.PrepareCAADiscovery(meta, c.Catalog), memo.Discovery
+		}
+		return slot
 	default:
 		return art.CatalogSlot{}
 	}
@@ -167,7 +176,7 @@ func (r Runtime) selectArt(user, epoch string, i Intent, rev uint64) (artSelecti
 	_, memo, plan, err := r.planArt(user, c, p)
 	if err == nil {
 		selected.image, selected.untilMs = plan.Image, plan.ImageUntilMs
-		if plan.ImageIndex >= 0 && memo.Evidence[c.Policy.Providers[plan.ImageIndex]].URL == plan.Image {
+		if plan.ImageLocal {
 			selected.untilMs = min(selected.untilMs, memo.UntilMs)
 		}
 	}
@@ -233,14 +242,16 @@ func (r Runtime) runArt(user, epoch string) error {
 	if before.LookupIndex < 0 {
 		return nil
 	}
-	slot := slots[before.LookupIndex]
 	name := c.Policy.Providers[before.LookupIndex]
-	observed, shared, err := r.resolveArt(epoch, c, live, name, slot, &cache)
+	slot := cache.EffectiveSlot(slots[before.LookupIndex], now)
+	// the match changes the next request, keep the old plan around to check the one we sent
+	guardCache, guardMemo := cache, memo
+	observed, shared, err := r.resolveArt(user, c, live, name, slot, guardMemo, &cache)
 	if err != nil {
 		return err
 	}
 	// the listener memo and wake can't survive a skip
-	c, live, err = r.liveArtRequest(user, play.stamp, name, slot.Key())
+	c, live, err = r.liveArtRequest(user, play.stamp, name, slot.Key(), guardCache, guardMemo)
 	if err != nil || live.stamp.PlaySeq == 0 {
 		return err
 	}
@@ -253,13 +264,17 @@ func (r Runtime) runArt(user, epoch string) error {
 		if memo.Evidence == nil {
 			memo.Evidence = make(map[string]art.CatalogEvidence)
 		}
-		memo.Evidence[name] = observed
+		if slot.IsDiscovery() {
+			memo.Discovery = observed
+		} else {
+			memo.Evidence[name] = observed
+		}
 		memo.UntilMs = live.until
 		ttl := (live.until-now-1)/1000 + 1
 		if err := (runtimeStore{r.KV}).saveArt(user, memo, ttl); err != nil {
 			return fmt.Errorf("save listener artwork: %w", err)
 		}
-		c, live, err = r.liveArtRequest(user, play.stamp, name, slot.Key())
+		c, live, err = r.liveArtRequest(user, play.stamp, name, slot.Key(), guardCache, guardMemo)
 		if err != nil || live.stamp.PlaySeq == 0 {
 			return err
 		}
@@ -280,38 +295,81 @@ func (r Runtime) runArt(user, epoch string) error {
 	return wakeErr
 }
 
-func (r Runtime) liveArtRequest(user string, stamp artStamp, name, key string) (artConfig, artPlay, error) {
+func (r Runtime) liveArtRequest(user string, stamp artStamp, name, key string, cache art.CatalogCache, memo artMemo) (artConfig, artPlay, error) {
 	c, play, err := r.liveArt(user, stamp.Epoch)
-	if err != nil || play.stamp != stamp || c.slot(name, play.meta, art.CatalogEvidence{}, r.ArtFetch != nil).Key() != key {
+	if err != nil || play.stamp != stamp {
+		return artConfig{}, artPlay{}, err
+	}
+	now := r.Now().UnixMilli()
+	slot := c.slot(name, play.meta, memo.forPlay(play, now), r.ArtFetch != nil)
+	if cache.EffectiveSlot(slot, now).Key() != key {
 		return artConfig{}, artPlay{}, err
 	}
 	return c, play, nil
 }
 
-func (r Runtime) resolveArt(epoch string, c artConfig, p artPlay, name string, slot art.CatalogSlot, cache *art.CatalogCache) (art.CatalogEvidence, bool, error) {
+func (r Runtime) resolveArt(user string, c artConfig, p artPlay, name string, slot art.CatalogSlot, memo artMemo, cache *art.CatalogCache) (art.CatalogEvidence, bool, error) {
 	if name == art.NativeProvider {
 		e := c.native.Lookup(p.meta, slot.Current, func() int64 { return r.Now().UnixMilli() })
 		return e, false, nil
 	}
+	b, err := cache.ReservePacing(slot.Request, r.Now().UnixMilli())
+	if err != nil {
+		return art.CatalogEvidence{}, false, err
+	}
+	paced := b != nil
+	if paced {
+		if err := r.KV.Set(catalogKey, b); err != nil {
+			return art.CatalogEvidence{}, false, fmt.Errorf("reserve artwork pace: %w", err)
+		}
+		_, live, err := r.liveArtRequest(user, p.stamp, name, slot.Key(), *cache, memo)
+		if err != nil || live.stamp.PlaySeq == 0 {
+			return art.CatalogEvidence{}, false, err
+		}
+	}
+	reserved := *cache
 	o := slot.Request.Resolve(r.ArtFetch)
 	now := r.Now().UnixMilli()
 	var share bool
 	if slot.Share && o.Shareable() {
-		live := r.artConfig().slot(name, p.meta, art.CatalogEvidence{}, r.ArtFetch != nil)
+		settings := r.artConfig()
+		if settings.policyID != p.stamp.Policy {
+			memo = artMemo{}
+		}
+		live := cache.EffectiveSlot(settings.slot(name, p.meta, memo.forPlay(p, now), r.ArtFetch != nil), now)
 		share = live.Share && live.Key() != "" && live.Key() == slot.Key()
 	}
-	ok, err := r.ready(epoch)
+	ok, err := r.ready(p.stamp.Epoch)
 	if err != nil || !ok {
 		return art.CatalogEvidence{}, false, err
 	}
-	b, err := cache.Record(o.WithSharing(share), now)
+	b, err = cache.Record(o.WithSharing(share), now)
 	if err != nil {
 		return art.CatalogEvidence{}, false, err
 	}
 	if b != nil {
 		if err := r.KV.Set(catalogKey, b); err != nil {
-			return art.CatalogEvidence{}, false, fmt.Errorf("save artwork catalog: %w", err)
+			saveErr := fmt.Errorf("save artwork catalog: %w", err)
+			if paced && o.Result().WaitMs > 0 {
+				saveErr = errors.Join(saveErr, r.keepArtCooldown(p.stamp.Epoch, reserved, o, now))
+			}
+			return art.CatalogEvidence{}, false, saveErr
 		}
 	}
 	return o.Evidence(slot.Current, now), share && b != nil, nil
+}
+
+func (r Runtime) keepArtCooldown(epoch string, cache art.CatalogCache, o art.CatalogObservation, now int64) error {
+	ok, err := r.ready(epoch)
+	if err != nil || !ok {
+		return err
+	}
+	b, err := cache.Record(o.WithSharing(false), now)
+	if err != nil || b == nil {
+		return err
+	}
+	if err := r.KV.Set(catalogKey, b); err != nil {
+		return fmt.Errorf("save artwork cooldown: %w", err)
+	}
+	return nil
 }

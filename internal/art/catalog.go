@@ -23,10 +23,11 @@ const (
 )
 
 type Result struct {
-	State     Outcome
-	URL       string
-	WaitMs    int64
-	playLocal bool
+	State          Outcome
+	URL            string
+	ReleaseGroupID string
+	WaitMs         int64
+	playLocal      bool
 }
 
 type Reply struct {
@@ -53,6 +54,7 @@ type CatalogInputs struct {
 	LastFMKey        string
 	ITunesStorefront string
 	AudioDBKey       string
+	CAAFindUntagged  bool
 }
 
 type catalogFactory func(Meta, CatalogInputs) CatalogRequest

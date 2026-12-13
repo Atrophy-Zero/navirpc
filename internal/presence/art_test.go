@@ -2,6 +2,7 @@ package presence
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"slices"
 	"strings"
@@ -404,6 +405,297 @@ func TestCutover_AudioDBKeyReplacementAndSharedCover(t *testing.T) {
 	}) || bytes.Contains(h.store.rows[catalogKey], []byte("fixture-")) {
 		t.Fatalf("album lookups: %d", len(calls))
 	}
+}
+
+func TestCutover_DiscoverySurvivesPlayMemoRoundTrip(t *testing.T) {
+	h := newCutover(t)
+	h.art = discoverySettings(false, caaRoute)
+	var calls []string
+	h.ArtFetch = func(method, endpoint string) (art.Reply, error) {
+		calls = append(calls, method)
+		if method == "GET" && strings.HasPrefix(endpoint, "https://musicbrainz.org/ws/2/release-group/?") {
+			return discoveryReply(), nil
+		}
+		if method == "HEAD" && endpoint == testFront {
+			return frontReply(method, endpoint)
+		}
+		t.Fatal("unexpected cover request")
+		return art.Reply{}, nil
+	}
+	startDiscovery(h)
+	intent := bytes.Clone(h.store.rows[IntentPrefix+"u"])
+	h.must(h.step())
+	memo, err := (runtimeStore{h.KV}).art("u")
+	if err != nil || memo.Discovery.ReleaseGroupID != testGroup || memo.Discovery.URL != "" || len(memo.Evidence) != 0 ||
+		!slices.Equal(calls, []string{"GET"}) {
+		t.Fatalf("first art turn: calls=%v memo=%+v err=%v", calls, memo, err)
+	}
+	h.artwork("card-1", "one", testLogo)
+	h.drain()
+	h.artwork("card-1", "one", testFront)
+	memo, err = (runtimeStore{h.KV}).art("u")
+	var snapshot struct{ Entries []art.CatalogEvidence }
+	if err != nil || memo.Evidence[caaRoute].URL != testFront || memo.Discovery.ReleaseGroupID != testGroup ||
+		!slices.Equal(calls, []string{"GET", "HEAD"}) || !bytes.Equal(intent, h.store.rows[IntentPrefix+"u"]) || h.renewals != 1 ||
+		json.Unmarshal(h.store.rows[catalogKey], &snapshot) != nil || len(snapshot.Entries) != 0 {
+		t.Fatalf("local cover: calls=%v memo=%+v shared=%v err=%v", calls, memo, snapshot.Entries, err)
+	}
+}
+
+func TestCutover_DiscoveredGroupWithoutFrontFallsThrough(t *testing.T) {
+	h := newCutover(t)
+	h.art = discoverySettings(true, caaRoute, "itunes")
+	var calls []string
+	h.ArtFetch = func(method, endpoint string) (art.Reply, error) {
+		switch {
+		case method == "GET" && strings.HasPrefix(endpoint, "https://musicbrainz.org/"):
+			calls = append(calls, "musicbrainz")
+			return discoveryReply(), nil
+		case method == "HEAD" && endpoint == testFront:
+			calls = append(calls, "caa")
+			return art.Reply{Status: 404}, nil
+		case method == "GET" && strings.HasPrefix(endpoint, "https://itunes.apple.com/"):
+			calls = append(calls, "itunes")
+			return searchReply(), nil
+		default:
+			t.Fatal("unexpected cover request")
+			return art.Reply{}, nil
+		}
+	}
+	startDiscovery(h)
+	h.must(h.step())
+	h.artwork("card-1", "one", testLogo)
+	h.drain()
+	h.artwork("card-1", "one", testCover)
+	if !slices.Equal(calls, []string{"musicbrainz", "caa", "itunes"}) || len(h.remote.history) != 2 {
+		t.Fatalf("fallback: calls=%v publishes=%d", calls, len(h.remote.history))
+	}
+}
+
+func TestCutover_RefusedPacingWriteStopsRequest(t *testing.T) {
+	h := newCutover(t)
+	h.art = discoverySettings(true, caaRoute)
+	calls := 0
+	h.ArtFetch = func(_, _ string) (art.Reply, error) {
+		calls++
+		return discoveryReply(), nil
+	}
+	startDiscovery(h)
+	h.store.failSet = catalogKey
+	if err := h.step(); !errors.Is(err, errStore) || calls != 0 {
+		t.Fatalf("catalog write refused: requests=%d err=%v", calls, err)
+	}
+	h.artwork("card-1", "one", testLogo)
+}
+
+func TestCutover_PacingWriteRechecksDiscoveryPermission(t *testing.T) {
+	h := newCutover(t)
+	h.art = discoverySettings(true, caaRoute)
+	h.ArtFetch = func(_, _ string) (art.Reply, error) {
+		t.Fatal("sent discovery after policy changed")
+		return art.Reply{}, nil
+	}
+	startDiscovery(h)
+	h.store.onCatalogSave = func() { h.art.Catalog.CAAFindUntagged = false }
+	h.drain()
+	h.artwork("card-1", "one", testLogo)
+}
+
+type catalogQuotaKV struct{ KV }
+
+func (s catalogQuotaKV) Set(key string, b []byte) error {
+	if key == catalogKey && bytes.Contains(b, []byte(`"entries"`)) {
+		return errStore
+	}
+	return s.KV.Set(key, b)
+}
+
+func TestCutover_RefusedObservationKeepsProviderCooldown(t *testing.T) {
+	h := newCutover(t)
+	h.KV = catalogQuotaKV{h.KV}
+	h.art = discoverySettings(true, caaRoute)
+	calls := 0
+	h.ArtFetch = func(_, _ string) (art.Reply, error) {
+		calls++
+		return art.Reply{Status: 503, Headers: map[string]string{"retry-after": "30"}}, nil
+	}
+	startDiscovery(h)
+	if err := h.step(); !errors.Is(err, errStore) || calls != 1 {
+		t.Fatalf("catalog result refused: requests=%d err=%v", calls, err)
+	}
+	h.advance(2)
+	next := releaseReport("playing", "two")
+	next.Track.RGID, next.Track.Album = "", "Different album"
+	h.must(h.PlaybackReport("u", h.now.Unix(), next))
+	h.drain()
+	if calls != 1 {
+		t.Fatalf("throttled catalog requests: %d", calls)
+	}
+	var snapshot struct {
+		Cooldowns map[string]int64
+		Entries   []art.CatalogEvidence
+	}
+	if err := json.Unmarshal(h.store.rows[catalogKey], &snapshot); err != nil ||
+		snapshot.Cooldowns["musicbrainz"] != 131_500 || len(snapshot.Entries) != 0 {
+		t.Fatalf("deadline-only write: %+v err=%v", snapshot, err)
+	}
+}
+
+func TestCutover_DiscoveryRequiresCurrentPlayForFront(t *testing.T) {
+	for _, change := range []string{"pause", "skip", "disabled"} {
+		t.Run(change, func(t *testing.T) {
+			h := newCutover(t)
+			h.art = discoverySettings(true, caaRoute)
+			calls := 0
+			h.ArtFetch = func(_, _ string) (art.Reply, error) {
+				if calls++; calls != 1 {
+					t.Fatal("stale discovery sent another request")
+				}
+				return discoveryReply(), nil
+			}
+			startDiscovery(h)
+			h.must(h.step())
+			h.nextOn(artQueue, "u")
+			h.advance(1)
+			switch change {
+			case "pause":
+				h.release("u", "paused", "one")
+			case "skip":
+				next := releaseReport("playing", "two")
+				next.Track.RGID, next.Track.Album = "", ""
+				h.must(h.PlaybackReport("u", h.now.Unix(), next))
+			case "disabled":
+				h.art.Catalog.CAAFindUntagged = false
+			}
+			h.drain()
+			if calls != 1 || h.store.rows["v2:w:a:u"] != nil {
+				t.Fatal("stale discovery woke the publisher")
+			}
+		})
+	}
+}
+
+func TestCutover_DisabledDiscoveryDropsInFlightFront(t *testing.T) {
+	h := newCutover(t)
+	h.art = discoverySettings(true, caaRoute)
+	head := 0
+	h.ArtFetch = func(method, endpoint string) (art.Reply, error) {
+		if method == "HEAD" && endpoint == testFront {
+			head++
+			h.art.Catalog.CAAFindUntagged = false
+			return frontReply(method, endpoint)
+		}
+		return discoveryReply(), nil
+	}
+	startDiscovery(h)
+	h.drain()
+	h.artwork("card-1", "one", testLogo)
+	if head != 1 || h.store.rows["v2:w:a:u"] != nil || h.store.rows[artPrefix+"u"] != nil ||
+		bytes.Contains(h.store.rows[catalogKey], []byte(testFront)) {
+		t.Fatal("late cover escaped disabled discovery")
+	}
+}
+
+func TestCutover_CAADoesNotSearchWithoutOptInOrWithTag(t *testing.T) {
+	for _, tagged := range []bool{false, true} {
+		name := "opt-out"
+		if tagged {
+			name = "tagged"
+		}
+		t.Run(name, func(t *testing.T) {
+			h := newCutover(t)
+			h.art = discoverySettings(true, caaRoute)
+			h.art.Catalog.CAAFindUntagged = tagged
+			calls, image := 0, testLogo
+			h.ArtFetch = func(method, endpoint string) (art.Reply, error) {
+				calls++
+				if !tagged || method != "HEAD" || endpoint != testFront {
+					t.Fatal("unexpected artwork lookup")
+				}
+				return frontReply(method, endpoint)
+			}
+			h.must(h.Start())
+			h.drain()
+			h.advance(1)
+			r := releaseReport("playing", "one")
+			want := 1
+			if tagged {
+				image = testFront
+			} else {
+				r.Track.RGID = ""
+				want = 0
+			}
+			h.must(h.PlaybackReport("u", h.now.Unix(), r))
+			h.drain()
+			h.artwork("card-1", "one", image)
+			if calls != want {
+				t.Fatalf("artwork lookups: %d", calls)
+			}
+		})
+	}
+}
+
+func TestCutover_BlockedDiscoveryDoesNotHoldNextPlay(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newCutover(t)
+		h.art = discoverySettings(true, caaRoute)
+		entered, release := make(chan struct{}), make(chan struct{})
+		h.ArtFetch = func(method, _ string) (art.Reply, error) {
+			if method != "GET" {
+				return art.Reply{}, errors.New("unexpected artwork request")
+			}
+			close(entered)
+			<-release
+			return discoveryReply(), nil
+		}
+		startDiscovery(h)
+		done := make(chan error, 1)
+		go func() { done <- h.step() }()
+		<-entered
+		h.advance(1)
+		next := releaseReport("playing", "two")
+		next.Track.RGID, next.Track.Album = "", ""
+		err := h.PlaybackReport("u", h.now.Unix(), next)
+		if err == nil && len(h.pending) != 0 {
+			err = h.step()
+		}
+		got := h.remote.visible["card-1"].card
+		close(release)
+		h.must(<-done)
+		h.must(err)
+		if got.Details != "two" || got.LargeImage != testLogo {
+			t.Fatalf("fallback during lookup: %+v", got)
+		}
+		if h.store.rows["v2:w:a:u"] != nil || h.store.rows[artPrefix+"u"] != nil {
+			t.Fatal("old search changed the new play")
+		}
+	})
+}
+
+func discoverySettings(share bool, providers ...string) ArtSettings {
+	return ArtSettings{
+		Policy:  ArtPolicy{Providers: providers, SharePublic: share},
+		Catalog: art.CatalogInputs{CAAFindUntagged: true}, Fallback: testLogo,
+	}
+}
+
+func startDiscovery(h *cutoverRig) {
+	h.t.Helper()
+	h.must(h.Start())
+	h.drain()
+	h.advance(1)
+	r := releaseReport("playing", "one")
+	r.Track.RGID = ""
+	h.must(h.PlaybackReport("u", h.now.Unix(), r))
+	h.nextOn(publishLane("u"), "u")
+	h.must(h.step())
+	h.artwork("card-1", "one", testLogo)
+	h.nextOn(artQueue, "u")
+}
+
+func discoveryReply() art.Reply {
+	return art.Reply{Status: 200, Body: []byte(`{"count":1,"release-groups":[
+		{"id":"` + testGroup + `","title":"Album","artist-credit":[{"name":"Album Artist"}]}]}`)}
 }
 
 func TestCutover_ResumeIgnoresMemoFromInterruptedSave(t *testing.T) {

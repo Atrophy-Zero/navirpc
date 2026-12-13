@@ -20,6 +20,7 @@ type cutoverKV struct {
 	failDelete    string
 	artTTL        int64
 	beforeArtSave func()
+	onCatalogSave func()
 }
 
 func (s *cutoverKV) Get(key string) ([]byte, bool, error) {
@@ -35,6 +36,9 @@ func (s *cutoverKV) Set(key string, b []byte) error {
 		return errStore
 	}
 	s.rows[key] = bytes.Clone(b)
+	if key == catalogKey && s.onCatalogSave != nil {
+		s.onCatalogSave()
+	}
 	return nil
 }
 
