@@ -177,6 +177,133 @@ func TestCutover_SameAlbumSkipPicksUpSharedCover(t *testing.T) {
 	h.artwork("card-1", "two", testFront)
 }
 
+const sharedITunesCover = "https://is1-ssl.mzstatic.com/image/thumb/fixture/100x100bb.jpg"
+
+func TestCutover_PreferredMissAdoptsCachedCover(t *testing.T) {
+	h := newCutover(t)
+	h.art = ArtSettings{Policy: ArtPolicy{Providers: []string{caaRoute, "itunes"}, SharePublic: true}, Fallback: testLogo}
+	var requests []string
+	h.ArtFetch = func(method, endpoint string) (art.Reply, error) {
+		requests = append(requests, method)
+		switch {
+		case slices.Equal(requests, []string{"GET"}) && strings.HasPrefix(endpoint, "https://itunes.apple.com/"):
+			h.advance(1)
+			h.release("u", "playing", "two")
+			h.nextOn(publishLane("u"), "u")
+			h.must(h.step())
+			h.artwork("card-1", "two", testLogo)
+			return searchCover(sharedITunesCover), nil
+		case slices.Equal(requests, []string{"GET", "HEAD"}) && endpoint == testFront:
+			return art.Reply{Status: 404}, nil
+		default:
+			return art.Reply{}, errors.New("unexpected artwork request")
+		}
+	}
+	h.must(h.Start())
+	h.drain()
+	h.advance(1)
+	first := releaseReport("playing", "one")
+	first.Track.RGID = ""
+	h.must(h.PlaybackReport("u", h.now.Unix(), first))
+	h.drain()
+	h.artwork("card-1", "two", sharedITunesCover)
+	if !slices.Equal(requests, []string{"GET", "HEAD"}) || len(h.remote.history) != 3 {
+		t.Fatalf("cover adoption: lookups=%v sends=%d", requests, len(h.remote.history))
+	}
+}
+
+func TestCutover_CoverLandsBeforeReportPlansArt(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		creating  bool
+		wantSends int
+	}{
+		{"existing card", false, 3},
+		{"first create in flight", true, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h := newCutover(t)
+				h.art = ArtSettings{Policy: ArtPolicy{Providers: []string{"itunes"}, SharePublic: true}, Fallback: testLogo}
+				h.must(h.Start())
+				h.drain()
+				h.advance(1)
+				if tc.creating {
+					r := h.ownerRecord()
+					r.RateUntilMs = h.now.UnixMilli() + 1_000
+					h.must((runtimeStore{h.KV}).SaveOwner("u", r))
+				}
+				lookupStarted, finishLookup := make(chan struct{}), make(chan struct{})
+				createStarted, finishCreate := make(chan struct{}), make(chan struct{})
+				defer close(finishCreate)
+				lookups := 0
+				h.ArtFetch = func(method, endpoint string) (art.Reply, error) {
+					lookups++
+					if lookups != 1 || method != "GET" || !strings.HasPrefix(endpoint, "https://itunes.apple.com/") {
+						return art.Reply{}, errors.New("unexpected artwork request")
+					}
+					close(lookupStarted)
+					<-finishLookup
+					return searchCover(sharedITunesCover), nil
+				}
+				h.release("u", "playing", "one")
+				h.nextOn(publishLane("u"), "u")
+				h.must(h.step())
+				h.nextOn(artQueue, "u")
+				lookupDone, createDone := make(chan error, 1), make(chan error, 1)
+				go func() { lookupDone <- h.step() }()
+				<-lookupStarted
+				h.advance(1)
+				if tc.creating {
+					h.remote.outcome = func(c cardCall) (bool, error) {
+						if c.op == create {
+							close(createStarted)
+							<-finishCreate
+						}
+						return true, nil
+					}
+				}
+				h.Enqueue = func(queue string, payload []byte) (string, error) {
+					id, err := h.enqueue(queue, payload)
+					if queue != publishLane("u") || err != nil {
+						return id, err
+					}
+					h.Enqueue = h.enqueue
+					h.nextOn(queue, "u")
+					if tc.creating {
+						go func() { createDone <- h.step() }()
+						<-createStarted
+					} else {
+						err = h.step()
+					}
+					close(finishLookup)
+					return id, errors.Join(err, <-lookupDone)
+				}
+				h.release("u", "playing", "two")
+				if tc.creating && h.ownerRecord().Active.LastCard != nil {
+					t.Error("create was acknowledged before report artwork planning")
+				}
+				last := h.remote.history[len(h.remote.history)-1]
+				if last.card.Details != "two" || last.card.LargeImage != testLogo || h.store.rows["v2:w:a:u"] != nil {
+					t.Errorf("fallback dispatch or stale wake: %+v", last.card)
+				}
+				if len(h.pending) != 1 || h.pending[0].queue != artQueue {
+					t.Errorf("cached cover did not queue artwork: %v", h.pending)
+				}
+				if tc.creating {
+					finishCreate <- struct{}{}
+					h.must(<-createDone)
+				}
+				h.drain()
+				h.artwork("card-1", "two", sharedITunesCover)
+				if lookups != 1 || len(h.remote.history) != tc.wantSends || h.remote.history[len(h.remote.history)-1].op != update {
+					t.Fatalf("cached cover adoption: lookups=%d sends=%d", lookups, len(h.remote.history))
+				}
+			})
+		})
+	}
+}
+
 func TestCutover_ListenersShareITunesByStorefront(t *testing.T) {
 	const (
 		usImage = "https://is1-ssl.mzstatic.com/image/thumb/us/100x100bb.jpg"

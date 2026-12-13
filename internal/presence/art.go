@@ -107,7 +107,7 @@ type artPlay struct {
 }
 
 func (p artPlay) hasCoverChange(plan art.CatalogPlan) bool {
-	return p.lastCard != nil && plan.ImageIndex >= 0 && p.lastCard.LargeImage != plan.Image
+	return plan.ImageIndex >= 0 && (p.lastCard == nil || p.lastCard.LargeImage != plan.Image)
 }
 
 func (c artConfig) play(i Intent, epoch string, rev uint64, now int64) artPlay {
@@ -296,7 +296,7 @@ func (r Runtime) runArt(user, epoch string) error {
 	memo = memo.forPlay(live, now)
 	after := cache.Plan(c.slots(live, memo, r.ArtFetch != nil), now, c.Fallback)
 	var wakeErr error
-	if before.Image != after.Image {
+	if before.Image != after.Image || live.hasCoverChange(after) {
 		wakeErr = r.wakeUser(epoch, user, "v2:w:a:")
 	}
 	if after.LookupIndex >= 0 {

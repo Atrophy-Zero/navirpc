@@ -123,6 +123,7 @@ func (r Runtime) wakeReportArt(user, epoch string, i Intent) error {
 	}
 	if rec.Active != nil {
 		p.stamp.Revision = rec.Active.Revision
+		p.lastCard = rec.Active.LastCard
 	}
 	return r.wakeArt(user, epoch, "v2:w:ra:", c, p)
 }
@@ -132,7 +133,7 @@ func (r Runtime) wakeArt(user, epoch, producer string, c artConfig, p artPlay) e
 		return nil
 	}
 	_, _, plan, err := r.planArt(user, c, p)
-	if err != nil || plan.LookupIndex < 0 {
+	if err != nil || (plan.LookupIndex < 0 && !p.hasCoverChange(plan)) {
 		return err
 	}
 	return r.wake(epoch, producer+user, artQueue, user)
@@ -158,6 +159,7 @@ func (r Runtime) wakeScanArt(user, epoch string, c artConfig, binding auth.Bindi
 		return err
 	}
 	play.stamp.Revision = rec.Active.Revision
+	play.lastCard = rec.Active.LastCard
 	return r.wakeArt(user, epoch, "v2:w:m:", c, play)
 }
 
