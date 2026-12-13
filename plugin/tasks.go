@@ -32,6 +32,13 @@ func scheduleOnce(seconds int32, payload, id string) error {
 	return nil
 }
 
+func cancelSchedule(id string) error {
+	if err := host.SchedulerCancelSchedule(id); err != nil {
+		return errors.New("host scheduler cancellation failed")
+	}
+	return nil
+}
+
 func createQueue(name string) error {
 	if err := host.TaskCreateQueue(name, host.QueueConfig{Concurrency: 1}); err != nil {
 		return errors.New("host queue registration failed")

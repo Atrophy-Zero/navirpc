@@ -31,6 +31,23 @@ func publishLane(user string) string {
 }
 
 func (r Runtime) Execute(queue string, payload []byte) error {
+	if len(payload) != 0 && payload[0] == publishAlarmTag {
+		var alarm publishAlarmPayload
+		if err := decodeRecord(payload[1:], &alarm, "Epoch", "User", "ID"); err != nil {
+			return err
+		}
+		if _, err := ListenerKey(publishHintPrefix, alarm.User); err != nil {
+			return err
+		}
+		if queue != publishLane(alarm.User) || alarm.Epoch == "" || !publishAlarmID(alarm.ID) {
+			return errors.New("invalid publish alarm task")
+		}
+		ok, err := r.ready(alarm.Epoch)
+		if err != nil || !ok {
+			return err
+		}
+		return r.runOwnerAlarm(alarm.User, alarm.Epoch, alarm.ID)
+	}
 	user := string(payload)
 	switch queue {
 	case scanQueue:

@@ -19,18 +19,19 @@ type LoadState struct {
 }
 
 type Owner struct {
-	Store        OwnerStore
-	Now          func() time.Time
-	Epoch        string
-	ReadLoad     func() (LoadState, bool, error)
-	ReadIntent   func(user string) (Intent, bool, error)
-	ReadBindings func() (auth.Bindings, error)
-	HasGrant     func(user string) (bool, error)
-	readArt      func(user string, intent Intent, revision uint64) (artSelection, error)
-	checkArt     func(artGuard) bool
-	Refresh      auth.Refresher
-	Publisher    Publisher
-	Enqueue      func(user string) error
+	Store          OwnerStore
+	Now            func() time.Time
+	Epoch          string
+	ReadLoad       func() (LoadState, bool, error)
+	ReadIntent     func(user string) (Intent, bool, error)
+	ReadBindings   func() (auth.Bindings, error)
+	HasGrant       func(user string) (bool, error)
+	readArt        func(user string, intent Intent, revision uint64) (artSelection, error)
+	checkArt       func(artGuard) bool
+	Refresh        auth.Refresher
+	Publisher      Publisher
+	Enqueue        func(user string) error
+	armPublishWake func(user string, atMs int64) error
 }
 
 var errLoadChanged = errors.New("publisher load is no longer ready")
@@ -164,12 +165,12 @@ func (o *Owner) Wake(user string) error {
 			return errors.Join(importErr, in.err, notice, err)
 		}
 	}
-	work, artErr := o.choose(user, &r, in, now)
+	work, nextAt, artErr := o.choose(user, &r, in, now)
 	notice = errors.Join(importErr, in.err, notice, artErr)
 	if work.op == "" {
-		return notice
+		return errors.Join(notice, o.wakeAt(user, nextAt))
 	}
-	return errors.Join(notice, o.run(user, store, &r, work))
+	return errors.Join(notice, o.run(user, store, &r, work, nextAt))
 }
 
 func (r *OwnerRecord) session(rev uint64) (*BindingSession, bool) {
@@ -317,11 +318,11 @@ func (v *revisionTokens) Save(user string, next auth.Stored) error {
 	return v.saveErr
 }
 
-func (o *Owner) run(user string, store OwnerStore, r *OwnerRecord, candidate mutation) error {
+func (o *Owner) run(user string, store OwnerStore, r *OwnerRecord, candidate mutation, otherAt int64) error {
 	rev := candidate.rev
 	work, notice := o.checkedWork(user, r, candidate)
-	if work.op == "" {
-		return notice
+	if !work.ready() {
+		return errors.Join(notice, o.wakeAt(user, earlierDeadline(work.notBeforeMs, otherAt)))
 	}
 	s, active := r.session(rev)
 	firstRenewal := auth.NeedsRefresh(s.Login, o.Now().Unix()) && !s.RenewalTried
@@ -333,9 +334,12 @@ func (o *Owner) run(user string, store OwnerStore, r *OwnerRecord, candidate mut
 		var err error
 		work, err = o.checkedWork(user, r, candidate)
 		notice = errors.Join(notice, err)
-		if work.op == "" {
+		if !work.ready() {
 			s.RenewalTried = false
-			return errors.Join(notice, store.SaveOwner(user, *r))
+			if err := store.SaveOwner(user, *r); err != nil {
+				return errors.Join(notice, err)
+			}
+			return errors.Join(notice, o.wakeAt(user, earlierDeadline(work.notBeforeMs, otherAt)))
 		}
 	}
 	tokens := &revisionTokens{user: user, rev: rev, store: store, record: r}
@@ -366,12 +370,15 @@ func (o *Owner) run(user string, store OwnerStore, r *OwnerRecord, candidate mut
 			renewErr = fmt.Errorf("reconnect required: %w", renewErr)
 		}
 		r.takeTurn(rev, active)
-		return errors.Join(notice, renewErr, store.SaveOwner(user, *r))
+		if err := store.SaveOwner(user, *r); err != nil {
+			return errors.Join(notice, renewErr, err)
+		}
+		return errors.Join(notice, renewErr, o.wakeAgain(user))
 	}
-	if work.op == "" {
+	if !work.ready() {
 		return errors.Join(notice, o.wakeAgain(user))
 	}
-	return errors.Join(notice, o.send(user, store, r, work, login))
+	return errors.Join(notice, o.send(user, store, r, work, login, otherAt != 0 && o.armPublishWake != nil))
 }
 
 func (s *BindingSession) canUse(login auth.Stored, now int64) bool {
@@ -420,7 +427,17 @@ func (o *Owner) wakeAgain(user string) error {
 	return o.Enqueue(user)
 }
 
-func (o *Owner) send(user string, store OwnerStore, r *OwnerRecord, work mutation, login auth.Stored) error {
+func (o *Owner) wakeAt(user string, at int64) error {
+	if at == 0 || o.armPublishWake == nil {
+		return nil
+	}
+	if err := o.fence(); err != nil {
+		return err
+	}
+	return o.armPublishWake(user, at)
+}
+
+func (o *Owner) send(user string, store OwnerStore, r *OwnerRecord, work mutation, login auth.Stored, reconsider bool) error {
 	s, active := r.session(work.rev)
 	prior := *s
 	attempts, cleanupTurn, lastCleanup := r.AttemptMs, r.CleanupTurn, r.LastCleanup
@@ -444,7 +461,7 @@ func (o *Owner) send(user string, store OwnerStore, r *OwnerRecord, work mutatio
 	}
 	final, inputErr := o.checkedWork(user, &guard, work)
 	dispatchAt := o.Now()
-	if !work.same(final) || !s.canUse(login, dispatchAt.Unix()) ||
+	if !final.ready() || !work.same(final) || !s.canUse(login, dispatchAt.Unix()) ||
 		(work.art.untilMs != 0 && dispatchAt.UnixMilli() >= work.art.untilMs) ||
 		(work.expiresMs != 0 && dispatchAt.UnixMilli() >= work.expiresMs) {
 		*s, r.AttemptMs = prior, attempts
@@ -481,7 +498,10 @@ func (o *Owner) send(user string, store OwnerStore, r *OwnerRecord, work mutatio
 	if saveErr != nil {
 		return errors.Join(inputErr, wireErr, saveErr)
 	}
-	if recoverNow || (active && r.nextRetirement(o.Now().UnixMilli()) != 0) || (work.op == remove && wireErr == nil) {
+	readyRetirement, laterRetirement := r.retirementWork(o.Now().UnixMilli())
+	throttled, ok := errors.AsType[*SessionError](wireErr)
+	if reconsider || recoverNow || (o.armPublishWake != nil && ok && throttled.Kind == Throttled) ||
+		(active && (readyRetirement != 0 || laterRetirement != 0 && o.armPublishWake != nil)) || (work.op == remove && wireErr == nil) {
 		return errors.Join(inputErr, wireErr, o.wakeAgain(user))
 	}
 	return errors.Join(inputErr, wireErr)

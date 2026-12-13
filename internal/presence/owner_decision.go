@@ -10,14 +10,15 @@ import (
 const seekToleranceMs = 3000
 
 type mutation struct {
-	rev       uint64
-	op        string
-	epoch     string
-	seq       uint64
-	expiresMs int64
-	desired   Desired
-	look      Look
-	art       artSelection
+	rev         uint64
+	op          string
+	epoch       string
+	seq         uint64
+	expiresMs   int64
+	notBeforeMs int64
+	desired     Desired
+	look        Look
+	art         artSelection
 }
 
 func (m mutation) same(next mutation) bool {
@@ -25,27 +26,41 @@ func (m mutation) same(next mutation) bool {
 		m.seq == next.seq && m.expiresMs == next.expiresMs && reflect.DeepEqual(m.desired.Act, next.desired.Act)
 }
 
-func (o *Owner) choose(user string, r *OwnerRecord, in ownerInputs, now int64) (mutation, error) {
+func (m mutation) ready() bool {
+	return m.op != "" && m.notBeforeMs == 0
+}
+
+func (o *Owner) choose(user string, r *OwnerRecord, in ownerInputs, now int64) (mutation, int64, error) {
 	var active mutation
 	var err error
 	if r.Active != nil {
 		active, err = o.workFor(user, r, r.Active.Revision, in, now)
 	}
-	if active.op == remove {
-		return active, err
+	now = o.Now().UnixMilli()
+	retirement, later := r.retirementWork(now)
+	at := earlierDeadline(active.notBeforeMs, later)
+	if active.ready() && active.op == remove {
+		return active, at, err
 	}
-	if active.op == "" || r.CleanupTurn {
-		if rev := r.nextRetirement(now); rev != 0 {
-			return mutation{rev: rev, op: remove}, err
-		}
+	if retirement != 0 && (!active.ready() || r.CleanupTurn) {
+		return mutation{rev: retirement, op: remove}, at, err
 	}
-	return active, err
+	if !active.ready() {
+		active = mutation{}
+	}
+	return active, at, err
 }
 
-func (r *OwnerRecord) nextRetirement(now int64) uint64 {
+func (r *OwnerRecord) retirementWork(now int64) (uint64, int64) {
 	var first, next uint64
+	var later int64
 	for _, s := range r.Retiring {
-		if s.Handle == "" || !r.due(&s, remove, now) {
+		at, ok := r.operationAt(&s, remove, now)
+		if !ok || s.Handle == "" {
+			continue
+		}
+		if at != 0 {
+			later = earlierDeadline(later, at)
 			continue
 		}
 		if first == 0 || s.Revision < first {
@@ -56,29 +71,55 @@ func (r *OwnerRecord) nextRetirement(now int64) uint64 {
 		}
 	}
 	if next != 0 {
-		return next
+		return next, later
 	}
-	return first
+	return first, later
 }
 
-func (r *OwnerRecord) due(s *BindingSession, op string, now int64) bool {
-	if s.Pending != "" || s.Login.Dead || s.Login.Refresh == "" || now <= 0 || now < r.RateUntilMs {
-		return false
+func earlierDeadline(a, b int64) int64 {
+	if a == 0 {
+		return b
+	}
+	if b == 0 {
+		return a
+	}
+	return min(a, b)
+}
+
+func (r *OwnerRecord) operationAt(s *BindingSession, op string, now int64) (int64, bool) {
+	if s.Pending != "" || s.Login.Dead || s.Login.Refresh == "" || now <= 0 {
+		return 0, false
 	}
 	if now < s.WaitUntilMs && (op != remove || s.WaitOp == remove || s.WaitOp == "") {
-		return false
+		return 0, false
 	}
+	return futureGate(now, max(r.RateUntilMs, r.budgetAt(op, now))), true
+}
+
+func futureGate(now, deadline int64) int64 {
+	if deadline <= now {
+		return 0
+	}
+	return deadline
+}
+
+func (r *OwnerRecord) budgetAt(op string, now int64) int64 {
 	limit := rateMax
 	if op == remove {
 		limit = rateBucket
 	}
-	n := 0
+	count := 0
 	for _, at := range r.AttemptMs {
 		if at >= now-rateWindowMs {
-			n++
+			count++
 		}
 	}
-	return n < limit
+	if count < limit {
+		return now
+	}
+	attempts := recentTimes(r.AttemptMs, now-rateWindowMs)
+	slices.Sort(attempts)
+	return addMs(attempts[count-limit], rateWindowMs+1)
 }
 
 func (o *Owner) workFor(user string, r *OwnerRecord, rev uint64, in ownerInputs, now int64) (mutation, error) {
@@ -101,8 +142,8 @@ func (r *OwnerRecord) action(rev uint64, in ownerInputs, now int64) mutation {
 	_, _, expires, validClock := playClock(i.Report)
 	stop := in.intentOK && ((!i.Playing && now >= i.StopUntilMs) || (validClock && now >= expires))
 	if !active || s.NeedsClear || in.absent || (in.hasBinding && !matches) || in.grantRemoved || stop {
-		if s.Handle != "" && r.due(s, remove, now) {
-			return mutation{rev: rev, op: remove}
+		if at, ok := r.operationAt(s, remove, now); ok && s.Handle != "" {
+			return mutation{rev: rev, op: remove, notBeforeMs: at}
 		}
 		return mutation{}
 	}
@@ -113,13 +154,17 @@ func (r *OwnerRecord) action(rev uint64, in ownerInputs, now int64) mutation {
 	if s.Handle != "" {
 		op = update
 	}
-	if op == update && i.Burst.Binding == s.Identity && now < i.Burst.UntilMs {
+	at, ok := r.operationAt(s, op, now)
+	if !ok {
 		return mutation{}
 	}
-	if !r.due(s, op, now) {
+	if op == update && i.Burst.Binding == s.Identity {
+		at = max(at, futureGate(now, i.Burst.UntilMs))
+	}
+	if max(now, at) >= expires {
 		return mutation{}
 	}
-	return mutation{rev: rev, op: op, epoch: i.Epoch, seq: i.Seq, expiresMs: expires}
+	return mutation{rev: rev, op: op, epoch: i.Epoch, seq: i.Seq, expiresMs: expires, notBeforeMs: at}
 }
 
 func (r *OwnerRecord) allowsPlay(s *BindingSession, in ownerInputs) bool {

@@ -93,7 +93,7 @@ type OwnerStore interface {
 
 func ListenerKey(prefix, user string) (string, error) {
 	switch prefix {
-	case OwnerPrefix, IntentPrefix, artPrefix:
+	case OwnerPrefix, IntentPrefix, artPrefix, publishHintPrefix:
 	default:
 		return "", errors.New("invalid listener key prefix")
 	}

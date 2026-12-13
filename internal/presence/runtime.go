@@ -21,20 +21,21 @@ const (
 )
 
 type Runtime struct {
-	KV           KV
-	Now          func() time.Time
-	ReadBindings func() (auth.Bindings, error)
-	HasGrant     func(string) (bool, error)
-	Refresh      auth.Refresher
-	Publisher    Publisher
-	Artwork      func() ArtSettings
-	ArtFetch     art.Fetch
-	Schedule     func(cron, payload, id string) error
-	ScheduleOnce func(seconds int32, payload, id string) error
-	CreateQueue  func(name string) error
-	Enqueue      func(queue string, payload []byte) (string, error)
-	TaskStatus   func(id string) (string, error)
-	ScanTiming   func(setup, visits time.Duration)
+	KV             KV
+	Now            func() time.Time
+	ReadBindings   func() (auth.Bindings, error)
+	HasGrant       func(string) (bool, error)
+	Refresh        auth.Refresher
+	Publisher      Publisher
+	Artwork        func() ArtSettings
+	ArtFetch       art.Fetch
+	Schedule       func(cron, payload, id string) error
+	ScheduleOnce   func(seconds int32, payload, id string) error
+	CancelSchedule func(id string) error
+	CreateQueue    func(name string) error
+	Enqueue        func(queue string, payload []byte) (string, error)
+	TaskStatus     func(id string) (string, error)
+	ScanTiming     func(setup, visits time.Duration)
 }
 
 func (r Runtime) Start() error {
@@ -171,6 +172,9 @@ func (r Runtime) holdStopped(user string, cur Intent, next *Intent, received int
 }
 
 func (r Runtime) Tick(id, payload string, recurring bool) error {
+	if !recurring && strings.HasPrefix(id, publishAlarmPrefix) {
+		return r.enqueuePublishAlarm(id, payload)
+	}
 	if !recurring && strings.HasPrefix(id, stopWakePrefix) {
 		var wake stopWake
 		if err := decodeRecord([]byte(payload), &wake, "Epoch", "User"); err != nil {
@@ -202,7 +206,7 @@ func (r Runtime) ready(epoch string) (bool, error) {
 
 func (r Runtime) owner(epoch string) Owner {
 	s := runtimeStore{r.KV}
-	return Owner{
+	o := Owner{
 		Store: s, Now: r.Now, Epoch: epoch,
 		ReadLoad: s.load, ReadIntent: s.intent, ReadBindings: r.ReadBindings, HasGrant: r.HasGrant,
 		readArt: func(user string, intent Intent, rev uint64) (artSelection, error) {
@@ -212,6 +216,12 @@ func (r Runtime) owner(epoch string) Owner {
 		Refresh:  r.Refresh, Publisher: r.Publisher,
 		Enqueue: func(user string) error { return r.wakeUser(epoch, user, "v2:w:o:") },
 	}
+	if r.ScheduleOnce != nil && r.CancelSchedule != nil {
+		o.armPublishWake = func(user string, atMs int64) error {
+			return r.armPublishWake(user, epoch, atMs)
+		}
+	}
+	return o
 }
 
 func (r Runtime) runOwner(user, epoch string) error {
