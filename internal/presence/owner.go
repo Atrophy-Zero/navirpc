@@ -544,7 +544,7 @@ func (o *Owner) send(user string, store OwnerStore, r *OwnerRecord, work mutatio
 	if saveErr != nil {
 		return errors.Join(inputErr, wireErr, saveErr)
 	}
-	readyRetirement, laterRetirement := r.retirementWork(o.Now().UnixMilli())
+	readyRetirement, laterRetirement := r.retirementWork(o.Now().UnixMilli(), 0)
 	throttled, ok := errors.AsType[*SessionError](wireErr)
 	if reconsider || recoverNow || (o.armPublishWake != nil && ok && throttled.Kind == Throttled) ||
 		(parkedRetirement && o.armPublishWake != nil) ||

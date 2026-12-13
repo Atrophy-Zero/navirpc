@@ -36,10 +36,15 @@ func (o *Owner) choose(user string, r *OwnerRecord, in ownerInputs, now int64) (
 	if r.Active != nil {
 		active, now, err = o.workFor(user, r, r.Active.Revision, in, now)
 	}
-	retirement, later := r.retirementWork(now)
+	retirement, later := r.retirementWork(now, 0)
 	at := earlierDeadline(active.notBeforeMs, later)
 	if active.ready() && active.op == remove {
 		return active, at, err
+	}
+	if retirement != 0 && active.ready() && !r.CleanupTurn {
+		if early := r.earlierClear(active, in, now); early != 0 {
+			return mutation{rev: early, op: remove}, at, err
+		}
 	}
 	if retirement != 0 && (!active.ready() || r.CleanupTurn) {
 		return mutation{rev: retirement, op: remove}, at, err
@@ -50,7 +55,24 @@ func (o *Owner) choose(user string, r *OwnerRecord, in ownerInputs, now int64) (
 	return active, at, err
 }
 
-func (r *OwnerRecord) retirementWork(now int64) (uint64, int64) {
+func (r *OwnerRecord) earlierClear(active mutation, in ownerInputs, now int64) uint64 {
+	if active.op != update || len(r.AttemptMs) == 0 {
+		return 0
+	}
+	last := slices.Max(r.AttemptMs)
+	opening := max(r.RateUntilMs, r.budgetAt(update, last))
+	if in.intent.Burst.Binding == r.Active.Identity {
+		opening = max(opening, in.intent.Burst.UntilMs)
+	}
+	// once a send has had its turn past the opening, go back to normal ordering
+	if opening <= last || opening > now {
+		return 0
+	}
+	rev, _ := r.retirementWork(now, opening)
+	return rev
+}
+
+func (r *OwnerRecord) retirementWork(now, before int64) (uint64, int64) {
 	var first, next uint64
 	var later int64
 	for _, s := range r.Retiring {
@@ -61,6 +83,11 @@ func (r *OwnerRecord) retirementWork(now int64) (uint64, int64) {
 		if at != 0 {
 			later = earlierDeadline(later, at)
 			continue
+		}
+		if before != 0 {
+			if at, ok := r.operationAt(&s, remove, before-1); !ok || at != 0 {
+				continue
+			}
 		}
 		if first == 0 || s.Revision < first {
 			first = s.Revision

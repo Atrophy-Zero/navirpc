@@ -76,6 +76,48 @@ func TestOwner_ClearPrecedenceAtBudgetOpening(t *testing.T) {
 	}
 }
 
+func TestOwner_LateWakeKeepsTheEarlierClearFirst(t *testing.T) {
+	h := newOwnerRig(t)
+	h.firstCard()
+	h.bind("b")
+	h.report("playing", "two")
+	h.wake()
+	h.now = 101_000
+	h.report("playing", "three")
+	o := h.owner()
+	o.ReadIntent = func(user string) (Intent, bool, error) {
+		i, ok, err := h.intent(user)
+		i.Burst = skipBurst{Binding: identify("b", "app"), ChangeMs: 101_000, UntilMs: 103_000}
+		return i, ok, err
+	}
+	armed := int64(0)
+	o.armPublishWake = func(_ string, at int64) error { armed = at; return nil }
+	h.remote.outcome = func(c cardCall) (bool, error) {
+		return false, &SessionError{Op: c.op, Kind: Throttled, WaitMs: 1_500}
+	}
+	requireSessionError(t, o.Wake("u"), Throttled)
+	if err := o.Wake("u"); err != nil || armed != 102_500 || len(h.remote.history) != 3 {
+		t.Fatalf("parked clear: alarm=%d sends=%d err=%v", armed, len(h.remote.history), err)
+	}
+	h.now = 103_100
+	h.remote.outcome = nil
+	if err := o.Wake("u"); err != nil {
+		t.Fatal(err)
+	}
+	h.show("card-2", "two", "bearer-b")
+	if len(h.remote.history) != 4 {
+		t.Fatalf("late wake: sends=%d", len(h.remote.history))
+	}
+	if c := h.remote.history[3]; c.op != remove || c.handle != "card-1" {
+		t.Fatalf("late wake: op=%s handle=%q", c.op, c.handle)
+	}
+	h.now = 121_001
+	if err := o.Wake("u"); err != nil {
+		t.Fatal(err)
+	}
+	h.show("card-2", "three", "bearer-b")
+}
+
 func TestOwner_ArtReadDelayDoesNotParkReadyWork(t *testing.T) {
 	h := newOwnerRig(t)
 	h.firstCard()
