@@ -68,17 +68,24 @@ func (r Runtime) Start() error {
 }
 
 func (r Runtime) Authorized(user string) (bool, error) {
+	_, allowed, err := r.authorizedBinding(user)
+	return allowed, err
+}
+
+func (r Runtime) authorizedBinding(user string) (auth.Binding, bool, error) {
 	if _, err := ListenerKey(IntentPrefix, user); err != nil {
-		return false, err
+		return auth.Binding{}, false, err
 	}
 	bindings, err := r.ReadBindings()
 	if err != nil {
-		return false, err
+		return auth.Binding{}, false, err
 	}
-	if _, active := bindings.Active[user]; !active {
-		return false, nil
+	binding, active := bindings.Active[user]
+	if !active {
+		return auth.Binding{}, false, nil
 	}
-	return r.HasGrant(user)
+	granted, err := r.HasGrant(user)
+	return binding, granted, err
 }
 
 func (r Runtime) PlaybackReport(user string, sourceSecond int64, report Report) error {
@@ -92,7 +99,7 @@ func (r Runtime) PlaybackReport(user string, sourceSecond int64, report Report) 
 	if sourceSecond <= load.StartedMs/1000 || sourceSecond > min(r.Now().Unix(), math.MaxInt64/1000) {
 		return nil
 	}
-	allowed, err := r.Authorized(user)
+	binding, allowed, err := r.authorizedBinding(user)
 	if err != nil || !allowed {
 		return err
 	}
@@ -106,6 +113,7 @@ func (r Runtime) PlaybackReport(user string, sourceSecond int64, report Report) 
 		return nil
 	}
 	holdErr := r.holdStopped(user, cur, &next, received)
+	applySkipBurst(cur, &next, identify(binding.Seed, binding.ClientID), received)
 	beforeSave, found, err := s.load()
 	if err != nil || !found || beforeSave.Epoch != load.Epoch {
 		return err

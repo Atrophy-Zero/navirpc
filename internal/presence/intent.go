@@ -21,7 +21,8 @@ type Intent struct {
 	PlaySeq     uint64 `json:",omitzero"` // saved intents from before play sequencing get one on fresh playback
 	Playing     bool
 	Report      Report
-	StopUntilMs int64 `json:",omitzero"`
+	StopUntilMs int64     `json:",omitzero"`
+	Burst       skipBurst `json:",omitzero"`
 	Displaced   map[string]DisplacedPlay
 	Terminals   []terminalWatermark `json:",omitempty"`
 }

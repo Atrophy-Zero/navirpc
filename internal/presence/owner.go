@@ -73,6 +73,9 @@ func validIntent(i Intent) bool {
 		(i.StopUntilMs != 0 && (i.Report.State != "stopped" || i.Playing || i.Seq == 0)) {
 		return false
 	}
+	if !i.Burst.valid() || (i.Burst.ChangeMs != 0 && (i.Seq == 0 || !i.Playing && i.StopUntilMs == 0)) {
+		return false
+	}
 	for _, mark := range i.Terminals {
 		if mark.Player == "" || mark.TrackID == "" || mark.AtMs <= i.Report.AtMs {
 			return false

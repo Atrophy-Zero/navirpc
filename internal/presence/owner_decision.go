@@ -113,6 +113,9 @@ func (r *OwnerRecord) action(rev uint64, in ownerInputs, now int64) mutation {
 	if s.Handle != "" {
 		op = update
 	}
+	if op == update && i.Burst.Binding == s.Identity && now < i.Burst.UntilMs {
+		return mutation{}
+	}
 	if !r.due(s, op, now) {
 		return mutation{}
 	}
