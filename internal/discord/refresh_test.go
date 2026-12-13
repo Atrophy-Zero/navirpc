@@ -45,10 +45,23 @@ func TestDecodeGrant_MalformedRotationRejectsBearer(t *testing.T) {
 }
 
 func TestRefresh_429RefusesRenewal(t *testing.T) {
-	f := &fakeDoer{resp: Response{StatusCode: 429}}
-	access, refresh, exp, err := Refresher{D: f}.Refresh("app1", "rt1")
-	if !errors.Is(err, auth.ErrRenewalRefused) || access != "" || refresh != "" || exp != 0 {
-		t.Fatalf("token endpoint refusal: err=%v", err)
+	for _, tc := range []struct {
+		name, header, body string
+		wait               int64
+	}{
+		{"body longer", "3", `{"retry_after":12.5}`, 12_500},
+		{"header longer", "6", `{"retry_after":4}`, 6_000},
+		{"unparseable", "", `{"retry_after":`, 2_000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &fakeDoer{resp: Response{StatusCode: 429, Headers: map[string]string{"Retry-After": tc.header}, Body: []byte(tc.body)}}
+			access, refresh, exp, err := Refresher{D: f}.Refresh("app1", "rt1")
+			refusal, ok := errors.AsType[*auth.RenewalRefusal](err)
+			if !errors.Is(err, auth.ErrRenewalRefused) || !ok || refusal.WaitMs != tc.wait ||
+				access != "" || refresh != "" || exp != 0 {
+				t.Fatalf("token endpoint refusal: hint=%+v err=%v", refusal, err)
+			}
+		})
 	}
 }
 

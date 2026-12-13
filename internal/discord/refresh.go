@@ -28,7 +28,13 @@ func (r Refresher) Refresh(clientID, refreshToken string) (access, newRefresh st
 		return "", "", 0, errors.New("token refresh transport failed")
 	}
 	if resp.StatusCode == 429 {
-		return "", "", 0, auth.ErrRenewalRefused
+		var body struct {
+			Retry json.RawMessage `json:"retry_after"`
+		}
+		if json.Unmarshal(resp.Body, &body) != nil {
+			body.Retry = nil
+		}
+		return "", "", 0, &auth.RenewalRefusal{WaitMs: retryAfterMs(resp.Headers, body.Retry)}
 	}
 	if resp.StatusCode == 400 {
 		var fields map[string]json.RawMessage

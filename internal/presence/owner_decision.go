@@ -92,7 +92,14 @@ func (r *OwnerRecord) operationAt(s *BindingSession, op string, now int64) (int6
 	if now < s.WaitUntilMs && (op != remove || s.WaitOp == remove || s.WaitOp == "") {
 		return 0, false
 	}
+	if s.renewalParked(op, now) {
+		return 0, false
+	}
 	return futureGate(now, max(r.RateUntilMs, r.budgetAt(op, now))), true
+}
+
+func (s *BindingSession) renewalParked(op string, now int64) bool {
+	return now < s.RenewAfterMs && ((op != update && op != remove) || !s.canUse(s.Login, now/1000))
 }
 
 func futureGate(now, deadline int64) int64 {

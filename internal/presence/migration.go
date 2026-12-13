@@ -72,6 +72,7 @@ type BindingSession struct {
 	Pending         string
 	WaitUntilMs     int64
 	WaitOp          string
+	RenewAfterMs    int64 `json:",omitzero"`
 	LastSuccessMs   int64
 	Failures        int
 	NeedsClear      bool
@@ -160,7 +161,7 @@ func (r OwnerRecord) validate() error {
 	seen := make(map[uint64]bool)
 	check := func(s BindingSession, active bool) error {
 		if s.Revision == 0 || s.Revision > r.NextRevision || seen[s.Revision] ||
-			s.WaitUntilMs < 0 || s.LastSuccessMs < 0 || s.Failures < 0 {
+			s.WaitUntilMs < 0 || s.RenewAfterMs < 0 || s.LastSuccessMs < 0 || s.Failures < 0 {
 			return errors.New("invalid owner revision")
 		}
 		seen[s.Revision] = true

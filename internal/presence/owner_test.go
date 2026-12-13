@@ -486,7 +486,7 @@ func TestOwner_RemovalDoesNotReplaySavedIntentOrSeed(t *testing.T) {
 }
 
 func TestOwner_OnlyExplicitRefusalAllowsDueBearer(t *testing.T) {
-	for _, stage := range []string{"refused", "timeout", "rotation save"} {
+	for _, stage := range []string{"refused", "timeout", "rotation save", "refusal save"} {
 		t.Run(stage, func(t *testing.T) {
 			h := newOwnerRig(t)
 			h.firstCard()
@@ -499,6 +499,9 @@ func TestOwner_OnlyExplicitRefusalAllowsDueBearer(t *testing.T) {
 				case "rotation save":
 					h.store.failSave = h.store.writes + 1
 					return "next", "new-rotation", 7200, nil
+				case "refusal save":
+					h.store.failSave = h.store.writes + 1
+					return "", "", 0, &auth.RenewalRefusal{WaitMs: 60_000}
 				default:
 					return "", "", 0, errors.New("renewal timed out")
 				}
@@ -510,11 +513,132 @@ func TestOwner_OnlyExplicitRefusalAllowsDueBearer(t *testing.T) {
 				}
 				return
 			}
-			if err == nil || len(h.remote.history) != 1 || savedOwner(t, h.store).Active.Login.Refresh != "rotated-a" {
+			r := savedOwner(t, h.store)
+			if err == nil || len(h.remote.history) != 1 || r.Active.Login.Refresh != "rotated-a" || r.Active.RenewAfterMs != 0 {
 				t.Fatal("uncertain renewal used an old bearer or claimed a saved rotation")
+			}
+			if stage == "refusal save" && (!errors.Is(err, errStore) || h.enqueues != 0) {
+				t.Fatalf("failed refusal save continued: err=%v wakes=%d", err, h.enqueues)
 			}
 			h.show("card-1", "one", "bearer-a")
 		})
+	}
+}
+
+func TestOwner_RenewalWaitAllowsDueBearer(t *testing.T) {
+	h := newOwnerRig(t)
+	h.firstCard()
+	h.now = 3_701_000
+	calls := 0
+	h.refresh = func(_, _ string) (string, string, int64, error) {
+		calls++
+		h.now += 500
+		return "", "", 0, &auth.RenewalRefusal{WaitMs: 60_000}
+	}
+	h.remote.outcome = func(c cardCall) (bool, error) {
+		r := savedOwner(t, h.store)
+		if c.bearer != "bearer-a" || r.Active.RenewAfterMs != 3_761_500 || r.RateUntilMs != 0 {
+			t.Errorf("bearer or deadline at dispatch: bearer=%q retry=%d cooldown=%d", c.bearer, r.Active.RenewAfterMs, r.RateUntilMs)
+		}
+		return true, nil
+	}
+	h.report("playing", "two")
+	h.wake()
+	h.now += 1_000
+	h.report("playing", "three")
+	h.wake()
+	h.show("card-1", "three", "bearer-a")
+	h.now += 1_000
+	h.report("paused", "three")
+	h.wake()
+	if calls != 1 || len(h.remote.history) != 4 || h.remote.history[3].op != remove || len(h.remote.visible) != 0 {
+		t.Fatalf("renewal wait: token calls=%d sends=%d visible=%d", calls, len(h.remote.history), len(h.remote.visible))
+	}
+}
+
+func TestOwner_RenewalWaitParksWithoutUsableBearer(t *testing.T) {
+	for _, state := range []string{"absent", "expired", "rejected"} {
+		t.Run(state, func(t *testing.T) {
+			h := newOwnerRig(t)
+			if state != "absent" {
+				h.firstCard()
+				h.now = 3_701_000
+				r := savedOwner(t, h.store)
+				if state == "expired" {
+					r.Active.Login.ExpiresAt = h.now / 1000
+				} else {
+					r.Active.RejectedBearers = []bindingID{identify("bearer-a", "")}
+				}
+				if err := h.store.SaveOwner("u", r); err != nil {
+					t.Fatal(err)
+				}
+			}
+			sends := len(h.remote.history)
+			calls := 0
+			h.refresh = func(_, _ string) (string, string, int64, error) {
+				calls++
+				return "", "", 0, &auth.RenewalRefusal{WaitMs: 60_000}
+			}
+			h.report("playing", "two")
+			h.enqueues = 0
+			o := h.owner()
+			o.armPublishWake = func(string, int64) error {
+				t.Error("token wait armed a publisher alarm")
+				return nil
+			}
+			if err := o.Wake("u"); !errors.Is(err, auth.ErrRenewalRefused) || h.enqueues != 1 {
+				t.Fatalf("parked revision: wakes=%d err=%v", h.enqueues, err)
+			}
+			h.now += 59_999
+			if err := o.Wake("u"); err != nil || calls != 1 || len(h.remote.history) != sends || h.enqueues != 1 {
+				t.Fatalf("inside the wait: calls=%d sends=%d wakes=%d err=%v", calls, len(h.remote.history), h.enqueues, err)
+			}
+			h.now++
+			h.refresh = func(_, _ string) (string, string, int64, error) {
+				calls++
+				return "new-bearer", "new-rotation", 7200, nil
+			}
+			h.wake()
+			r := savedOwner(t, h.store)
+			if calls != 2 || len(h.remote.history) != sends+1 || r.Active.RenewAfterMs != 0 {
+				t.Fatalf("renewal recovery: calls=%d sends=%d deadline=%d", calls, len(h.remote.history), r.Active.RenewAfterMs)
+			}
+			h.show("card-1", "two", "new-bearer")
+		})
+	}
+}
+
+func TestOwner_ParkedRetireeDoesNotInheritOrDelayActiveWork(t *testing.T) {
+	h := newOwnerRig(t)
+	h.firstCard()
+	r := savedOwner(t, h.store)
+	r.Active.Login.ExpiresAt = h.now / 1000
+	if err := h.store.SaveOwner("u", r); err != nil {
+		t.Fatal(err)
+	}
+	h.now += 1_000
+	h.report("playing", "two")
+	var renewals []string
+	h.refresh = func(_, seed string) (string, string, int64, error) {
+		renewals = append(renewals, seed)
+		if seed == "rotated-a" {
+			return "", "", 0, &auth.RenewalRefusal{WaitMs: 60_000}
+		}
+		return "bearer-b", "rotated-b", 7200, nil
+	}
+	if err := h.owner().Wake("u"); !errors.Is(err, auth.ErrRenewalRefused) || len(h.remote.history) != 1 {
+		t.Fatalf("parked old account: sends=%d err=%v", len(h.remote.history), err)
+	}
+	h.bind("b")
+	h.wake()
+	h.now += 1_000
+	h.report("playing", "three")
+	h.wake()
+	h.show("card-2", "three", "bearer-b")
+	r = savedOwner(t, h.store)
+	if !slices.Equal(renewals, []string{"rotated-a", "b"}) || len(h.remote.history) != 3 ||
+		len(r.Retiring) != 1 || r.Retiring[0].RenewAfterMs != 161_000 || r.Active.RenewAfterMs != 0 {
+		t.Fatalf("isolated revision waits: renewals=%v retiring=%d sends=%d", renewals, len(r.Retiring), len(h.remote.history))
 	}
 }
 

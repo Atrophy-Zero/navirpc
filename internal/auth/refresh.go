@@ -10,6 +10,11 @@ var (
 	ErrRenewalRefused = errors.New("token renewal refused")
 )
 
+type RenewalRefusal struct{ WaitMs int64 }
+
+func (*RenewalRefusal) Error() string { return ErrRenewalRefused.Error() }
+func (*RenewalRefusal) Unwrap() error { return ErrRenewalRefused }
+
 type TokenStore interface {
 	Load(userID string) (Stored, bool, error)
 	Save(userID string, s Stored) error

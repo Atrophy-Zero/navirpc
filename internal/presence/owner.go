@@ -325,7 +325,8 @@ func (o *Owner) run(user string, store OwnerStore, r *OwnerRecord, candidate mut
 		return errors.Join(notice, o.wakeAt(user, earlierDeadline(work.notBeforeMs, otherAt)))
 	}
 	s, active := r.session(rev)
-	firstRenewal := auth.NeedsRefresh(s.Login, o.Now().Unix()) && !s.RenewalTried
+	now := o.Now()
+	firstRenewal := now.UnixMilli() >= s.RenewAfterMs && auth.NeedsRefresh(s.Login, now.Unix()) && !s.RenewalTried
 	if firstRenewal {
 		s.RenewalTried = true
 		if err := store.SaveOwner(user, *r); err != nil {
@@ -342,22 +343,59 @@ func (o *Owner) run(user string, store OwnerStore, r *OwnerRecord, candidate mut
 			return errors.Join(notice, o.wakeAt(user, earlierDeadline(work.notBeforeMs, otherAt)))
 		}
 	}
-	tokens := &revisionTokens{user: user, rev: rev, store: store, record: r}
 	prior := s.Login
-	login, renewErr := auth.EnsureFresh(user, tokens, o.Refresh, o.Now().Unix())
-	if tokens.saveErr != nil {
-		return errors.Join(notice, fmt.Errorf("save credential result: %w", tokens.saveErr))
-	}
-	if firstRenewal && errors.Is(renewErr, auth.ErrRenewalRefused) {
-		s.RenewalTried = false
+	login := prior
+	var renewErr error
+	now = o.Now()
+	waiting := now.UnixMilli() < s.RenewAfterMs
+	if waiting {
+		if firstRenewal {
+			s.RenewalTried = false
+			if err := store.SaveOwner(user, *r); err != nil {
+				return errors.Join(notice, err)
+			}
+		}
+	} else {
+		tokens := &revisionTokens{user: user, rev: rev, store: store, record: r}
+		login, renewErr = auth.EnsureFresh(user, tokens, o.Refresh, now.Unix())
+		if tokens.saveErr != nil {
+			return errors.Join(notice, fmt.Errorf("save credential result: %w", tokens.saveErr))
+		}
+		switch {
+		case errors.Is(renewErr, auth.ErrRenewalRefused):
+			refusedAt := o.Now().UnixMilli()
+			s.RenewAfterMs = max(s.RenewAfterMs, addMs(refusedAt, renewalWait(renewErr)))
+			if firstRenewal {
+				s.RenewalTried = false
+			}
+			if s.renewalParked(work.op, refusedAt) {
+				r.takeTurn(rev, active)
+			}
+			if err := store.SaveOwner(user, *r); err != nil {
+				return errors.Join(notice, renewErr, fmt.Errorf("save token renewal wait: %w", err))
+			}
+		case renewErr == nil && s.RenewAfterMs != 0 && auth.NeedsRefresh(prior, now.Unix()):
+			s.RenewAfterMs = 0
+			if err := store.SaveOwner(user, *r); err != nil {
+				return errors.Join(notice, fmt.Errorf("clear token renewal wait: %w", err))
+			}
+		}
 	}
 	work, inputErr := o.currentWork(user, r, rev)
 	notice = errors.Join(notice, inputErr)
-	if errors.Is(renewErr, auth.ErrRenewalRefused) && (work.op == update || work.op == remove) &&
-		prior == s.Login && s.canUse(prior, o.Now().Unix()) {
+	if waiting && !work.ready() {
+		return errors.Join(notice, o.wakeAgain(user))
+	}
+	if errors.Is(renewErr, auth.ErrRenewalRefused) {
+		if (work.op != update && work.op != remove) || !s.canUse(prior, o.Now().Unix()) {
+			return errors.Join(notice, renewErr, o.wakeAgain(user))
+		}
 		login, renewErr = prior, nil
 	}
 	if renewErr == nil && !s.canUse(login, o.Now().Unix()) {
+		if waiting {
+			return errors.Join(notice, o.wakeAgain(user))
+		}
 		if slices.Contains(s.RejectedBearers, identify(login.Access, "")) {
 			s.Login.Access, s.Login.ExpiresAt = "", 0
 		}
@@ -379,6 +417,13 @@ func (o *Owner) run(user string, store OwnerStore, r *OwnerRecord, candidate mut
 		return errors.Join(notice, o.wakeAgain(user))
 	}
 	return errors.Join(notice, o.send(user, store, r, work, login, otherAt != 0 && o.armPublishWake != nil))
+}
+
+func renewalWait(err error) int64 {
+	if refusal, ok := errors.AsType[*auth.RenewalRefusal](err); ok && refusal.WaitMs > 0 {
+		return refusal.WaitMs
+	}
+	return 2_000
 }
 
 func (s *BindingSession) canUse(login auth.Stored, now int64) bool {
