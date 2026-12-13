@@ -54,6 +54,28 @@ func TestOwner_QuietWindowAndCooldownKeepClearReserve(t *testing.T) {
 	}
 }
 
+func TestOwner_ClearPrecedenceAtBudgetOpening(t *testing.T) {
+	h := newOwnerRig(t)
+	h.firstCard()
+	h.bind("b")
+	h.report("playing", "two")
+	h.wake()
+	h.report("paused", "two")
+	r := savedOwner(t, h.store)
+	r.AttemptMs = []int64{100_000, 100_001, 100_002, 100_003, 100_004}
+	h.now = 120_001
+	o := h.owner()
+	in := o.inputs("u")
+	work, at, err := o.choose("u", &r, in, 120_000)
+	if err != nil || work.op != "" || at != 120_001 {
+		t.Fatalf("selection before opening: rev=%d op=%s at=%d err=%v", work.rev, work.op, at, err)
+	}
+	work, _, err = o.choose("u", &r, in, h.now)
+	if err != nil || work.op != remove || work.rev != r.Active.Revision {
+		t.Fatalf("clear precedence: rev=%d op=%s err=%v", work.rev, work.op, err)
+	}
+}
+
 func TestOwner_ArtReadDelayDoesNotParkReadyWork(t *testing.T) {
 	h := newOwnerRig(t)
 	h.firstCard()
@@ -152,6 +174,42 @@ func TestCutover_OldAlarmDoesNotRemoveReplacement(t *testing.T) {
 	h.show("card-1", "second")
 }
 
+func TestCutover_CancelledAlarmDoesNotLeaveHint(t *testing.T) {
+	for _, due := range []bool{false, true} {
+		name := "replacement refused"
+		if due {
+			name = "deadline passed"
+		}
+		t.Run(name, func(t *testing.T) {
+			h, _ := heldBurstRig(t)
+			alarms := capturePublishAlarms(h)
+			h.must(h.Execute(publishLane("u"), []byte("u")))
+			at := h.now.UnixMilli() + 1_000
+			refused := errors.New("replacement refused")
+			h.ScheduleOnce = func(int32, string, string) error { return refused }
+			h.CancelSchedule = func(id string) error {
+				if id != (*alarms)[0].id {
+					t.Fatalf("wrong cancellation: %s", id)
+				}
+				if due {
+					h.advance(1)
+				}
+				return nil
+			}
+			err := h.armPublishWake("u", h.scheduled, at)
+			if due && err != nil || !due && !errors.Is(err, refused) {
+				t.Fatalf("replacement outcome: %v", err)
+			}
+			if _, found, err := h.loadPublishHint(publishHintPrefix + "u"); err != nil || found {
+				t.Fatalf("cancelled hint: present=%v err=%v", found, err)
+			}
+			if due && len(h.pending) != 1 {
+				t.Fatalf("due wake: %v", h.pending)
+			}
+		})
+	}
+}
+
 func TestCutover_RefusedAlarmLeavesScanRecovery(t *testing.T) {
 	h, _ := heldBurstRig(t)
 	refused := errors.New("alarm refused")
@@ -241,6 +299,57 @@ func TestOwner_FailedRetireeRenewalDoesNotLoseActiveDeadline(t *testing.T) {
 			}
 			if err := o.Wake("u"); err != nil || armed != 3_703_000 {
 				t.Fatalf("active deadline: alarm=%d err=%v", armed, err)
+			}
+		})
+	}
+}
+
+func TestOwner_ParkedRetirementSendLeavesActiveWake(t *testing.T) {
+	for _, failedSave := range []bool{false, true} {
+		name := "saved"
+		if failedSave {
+			name = "write refused"
+		}
+		t.Run(name, func(t *testing.T) {
+			h := newOwnerRig(t)
+			h.firstCard()
+			h.bind("b")
+			h.report("playing", "two")
+			h.wake()
+			r := savedOwner(t, h.store)
+			r.AttemptMs = []int64{98_000, 99_000, 100_000}
+			if err := h.store.SaveOwner("u", r); err != nil {
+				t.Fatal(err)
+			}
+			h.enqueues = 0
+			h.report("playing", "settled")
+			timeout := errors.New("retirement clear timed out")
+			h.remote.outcome = func(c cardCall) (bool, error) {
+				if c.op != remove || c.handle != "card-1" {
+					t.Fatalf("retirement chose %+v", c)
+				}
+				if failedSave {
+					h.store.failSave = h.store.writes + 1
+				}
+				return false, timeout
+			}
+			o := h.owner()
+			var armed int64
+			o.armPublishWake = func(_ string, at int64) error { armed = at; return nil }
+			if err := o.Wake("u"); !errors.Is(err, timeout) || len(h.remote.history) != 3 {
+				t.Fatalf("retirement: sends=%d err=%v", len(h.remote.history), err)
+			}
+			if failedSave {
+				if h.enqueues != 0 {
+					t.Fatal("failed result save continued publisher work")
+				}
+				return
+			}
+			if h.enqueues != 1 {
+				t.Fatalf("retirement continuation: %d", h.enqueues)
+			}
+			if err := o.Wake("u"); err != nil || armed != 118_001 || len(h.remote.history) != 3 {
+				t.Fatalf("active deadline: at=%d sends=%d err=%v", armed, len(h.remote.history), err)
 			}
 		})
 	}

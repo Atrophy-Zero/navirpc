@@ -34,9 +34,8 @@ func (o *Owner) choose(user string, r *OwnerRecord, in ownerInputs, now int64) (
 	var active mutation
 	var err error
 	if r.Active != nil {
-		active, err = o.workFor(user, r, r.Active.Revision, in, now)
+		active, now, err = o.workFor(user, r, r.Active.Revision, in, now)
 	}
-	now = o.Now().UnixMilli()
 	retirement, later := r.retirementWork(now)
 	at := earlierDeadline(active.notBeforeMs, later)
 	if active.ready() && active.op == remove {
@@ -122,14 +121,14 @@ func (r *OwnerRecord) budgetAt(op string, now int64) int64 {
 	return addMs(attempts[count-limit], rateWindowMs+1)
 }
 
-func (o *Owner) workFor(user string, r *OwnerRecord, rev uint64, in ownerInputs, now int64) (mutation, error) {
+func (o *Owner) workFor(user string, r *OwnerRecord, rev uint64, in ownerInputs, now int64) (mutation, int64, error) {
 	m := r.action(rev, in, now)
 	if m.expiresMs == 0 || o.readArt == nil {
-		return r.render(m, in, artSelection{}, now), nil
+		return r.render(m, in, artSelection{}, now), now, nil
 	}
 	art, err := o.readArt(user, in.intent, rev)
 	now = o.Now().UnixMilli()
-	return r.render(r.action(rev, in, now), in, art, now), err
+	return r.render(r.action(rev, in, now), in, art, now), now, err
 }
 
 func (r *OwnerRecord) action(rev uint64, in ownerInputs, now int64) mutation {

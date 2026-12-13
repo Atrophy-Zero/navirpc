@@ -391,7 +391,7 @@ func (o *Owner) currentWork(user string, r *OwnerRecord, rev uint64) (mutation, 
 		return mutation{}, err
 	}
 	in := o.inputs(user)
-	work, err := o.workFor(user, r, rev, in, o.Now().UnixMilli())
+	work, _, err := o.workFor(user, r, rev, in, o.Now().UnixMilli())
 	return work, errors.Join(in.err, err)
 }
 
@@ -487,6 +487,7 @@ func (o *Owner) send(user string, store OwnerStore, r *OwnerRecord, work mutatio
 	finishedAt := o.Now().UnixMilli()
 	r.AttemptMs[len(r.AttemptMs)-1] = max(now, finishedAt)
 	recoverNow := r.finish(s, work, handle, wireErr, finishedAt)
+	parkedRetirement := !active && (s.Pending != "" || s.WaitUntilMs > finishedAt)
 	if s.Pending != "" {
 		wireErr = errors.Join(wireErr, s.holdNotice())
 		if !active {
@@ -501,6 +502,7 @@ func (o *Owner) send(user string, store OwnerStore, r *OwnerRecord, work mutatio
 	readyRetirement, laterRetirement := r.retirementWork(o.Now().UnixMilli())
 	throttled, ok := errors.AsType[*SessionError](wireErr)
 	if reconsider || recoverNow || (o.armPublishWake != nil && ok && throttled.Kind == Throttled) ||
+		(parkedRetirement && o.armPublishWake != nil) ||
 		(active && (readyRetirement != 0 || laterRetirement != 0 && o.armPublishWake != nil)) || (work.op == remove && wireErr == nil) {
 		return errors.Join(inputErr, wireErr, o.wakeAgain(user))
 	}

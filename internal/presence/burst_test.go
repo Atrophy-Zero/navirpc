@@ -103,6 +103,11 @@ func TestOwner_SkipDuringReservationRollsBackAttempt(t *testing.T) {
 	h.firstCard()
 	h.report("playing", "two")
 	o := h.owner()
+	r := savedOwner(t, h.store)
+	candidate, _, err := o.workFor("u", &r, r.Active.Revision, o.inputs("u"), h.now)
+	if err != nil || !candidate.ready() {
+		t.Fatalf("leading update: ready=%v err=%v", candidate.ready(), err)
+	}
 	read := o.ReadLoad
 	writes := h.store.writes
 	injected := false
@@ -130,10 +135,14 @@ func TestOwner_SkipDuringReservationRollsBackAttempt(t *testing.T) {
 		}
 		return read()
 	}
-	err := o.Wake("u")
-	r := savedOwner(t, h.store)
+	err = o.Wake("u")
+	r = savedOwner(t, h.store)
 	if err != nil || !injected || len(h.remote.history) != 1 || r.Active.Pending != "" || len(r.AttemptMs) != 1 {
 		t.Fatalf("burst reservation: injected=%v pending=%q attempts=%d sends=%d err=%v", injected, r.Active.Pending, len(r.AttemptMs), len(h.remote.history), err)
+	}
+	blocked, err := o.checkedWork("u", &r, candidate)
+	if err != nil || blocked.op != update || blocked.notBeforeMs != 102_001 {
+		t.Fatalf("pre-send hold: op=%s until=%d err=%v", blocked.op, blocked.notBeforeMs, err)
 	}
 }
 

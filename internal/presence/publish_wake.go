@@ -74,6 +74,13 @@ func (r Runtime) armPublishWake(user, epoch string, atMs int64) error {
 		if err := r.CancelSchedule(hint.ID); err != nil {
 			return fmt.Errorf("cancel publish alarm: %w", err)
 		}
+		ok, err := r.ready(epoch)
+		if err != nil || !ok {
+			return err
+		}
+		if err := r.KV.Delete(key); err != nil {
+			return fmt.Errorf("drop cancelled publish alarm: %w", err)
+		}
 	}
 	ok, err = r.ready(epoch)
 	if err != nil || !ok {
