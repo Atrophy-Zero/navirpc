@@ -221,7 +221,10 @@ func (r Runtime) liveArt(user, epoch string) (artConfig, artPlay, error) {
 	}
 	c := r.artConfig()
 	p := c.play(in.intent, epoch, rec.Active.Revision, r.Now().UnixMilli())
-	p.lastCard = rec.Active.LastCard
+	// an active update can replace that image before the publisher runs again
+	if rec.Active.Pending != update || rec.Active.HoldReported {
+		p.lastCard = rec.Active.LastCard
+	}
 	return c, p, nil
 }
 

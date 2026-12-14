@@ -243,6 +243,72 @@ func TestCutover_PacedHitCatchesSameAlbumSuccessor(t *testing.T) {
 	}
 }
 
+func TestCutover_PacedHitSurvivesPendingFallback(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const cover = "https://r2.theaudiodb.com/images/media/album/thumb/cover-1.jpg"
+		h := newCutover(t)
+		h.art = ArtSettings{Policy: ArtPolicy{Providers: []string{art.AudioDBProvider}, SharePublic: true}, Fallback: testLogo}
+		started, finish := make(chan struct{}), make(chan struct{})
+		dispatched, acknowledge := make(chan struct{}), make(chan struct{})
+		calls := 0
+		h.ArtFetch = func(string, string) (art.Reply, error) {
+			calls++
+			album := "Album"
+			if calls == 2 {
+				album = "Other Album"
+				close(started)
+				<-finish
+			}
+			return art.Reply{Status: 200, Body: []byte(`{"album":[{"strArtist":"Album Artist","strAlbum":"` + album + `","strAlbumThumb":"` + cover + `"}]}`)}, nil
+		}
+		h.must(h.Start())
+		h.drain()
+		h.advance(1)
+		h.release("u", "playing", "one")
+		h.drain()
+		h.artwork("card-1", "one", cover)
+		h.advance(21)
+		report := func(title string) {
+			r := releaseReport("playing", title)
+			r.Track.Album = "Other Album"
+			h.must(h.PlaybackReport("u", h.now.Unix(), r))
+		}
+		report("two")
+		h.nextOn(artQueue, "u")
+		artDone, pubDone := make(chan error, 1), make(chan error, 1)
+		go func() { artDone <- h.step() }()
+		<-started
+		h.advance(1)
+		report("three")
+		if len(h.pending) != 1 || h.pending[0].queue != publishLane("u") {
+			t.Errorf("pacing should leave only the publisher queued: %v", h.pending)
+		}
+		h.advance(2)
+		h.remote.outcome = func(c cardCall) (bool, error) {
+			if c.card.LargeImage == testLogo {
+				close(dispatched)
+				<-acknowledge
+			}
+			return true, nil
+		}
+		go func() { pubDone <- h.step() }()
+		<-dispatched
+		s := h.ownerRecord().Active
+		if s.Pending != update || s.LastCard == nil || s.LastCard.LargeImage != cover {
+			t.Error("fallback update didn't overlap the acknowledged cover")
+		}
+		close(finish)
+		h.must(<-artDone)
+		close(acknowledge)
+		h.must(<-pubDone)
+		h.drain()
+		h.artwork("card-1", "three", cover)
+		if calls != 2 || len(h.remote.history) != 4 || h.remote.history[3].op != update {
+			t.Fatalf("paced handoff: lookups=%d sends=%d", calls, len(h.remote.history))
+		}
+	})
+}
+
 func TestCutover_CoverLandsBeforeReportPlansArt(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
